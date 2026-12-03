@@ -510,7 +510,7 @@ def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_dow
 
         UsdUtils.ModifyAssetPaths(layer, rewrite)
         if changed:
-            os.makedirs(os.path.dirname(output), exist_ok=True)
+            lease.prepare(Path(output))
             if not layer.Export(output):
                 raise RuntimeError(f"Unable to save resolved USD layer: {output}")
             lease.record(Path(output), source)
@@ -729,10 +729,22 @@ def _unlock_owner(handle: BinaryIO) -> None:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _views_directory() -> Path:
+    """Return the writable parent directory for process-locked asset views."""
+    views = _cache_directory() / "views"
+    try:
+        views.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return views
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / "isaaclab_ovstorage_views"
+        fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return fallback
+
+
 def _recover_views(views: Path) -> None:
     """Remove view directories left behind by terminated processes."""
     for old in views.iterdir():
-        if not old.is_dir():
+        if not re.fullmatch(r"[0-9a-f]{32}", old.name) or old.is_symlink() or not old.is_dir():
             continue
         try:
             owner = (old / "owner").open("a+b")
@@ -760,31 +772,34 @@ class _AssetLease(contextlib.ExitStack):
 
     def __init__(self) -> None:
         super().__init__()
+        self._pid = os.getpid()
         self.active = False
         self._sources: list[str] = []
-        views = _cache_directory() / "views"
-        try:
-            views.mkdir(parents=True, exist_ok=True)
+        self.directory = _views_directory() / uuid.uuid4().hex
+
+    def prepare(self, path: Path) -> None:
+        """Lazily create and lock this view directory when a localized file is materialized."""
+        if not self.active:
+            views = self.directory.parent
             with FileLock(str(views / "sessions.lock")):
                 _recover_views(views)
-                self.directory = views / uuid.uuid4().hex
-                self.directory.mkdir()
-                self.callback(shutil.rmtree, self.directory, True)
-                owner = self.enter_context((self.directory / "owner").open("a+b"))
+                self.directory.mkdir(mode=0o700)
+                owner = (self.directory / "owner").open("a+b")
                 if not _try_lock_owner(owner):
+                    owner.close()
+                    shutil.rmtree(self.directory, ignore_errors=True)
                     raise OSError(f"Unable to lock asset view '{self.directory}'")
-                self.callback(_unlock_owner, owner)
-        except OSError:
-            self.directory = Path(tempfile.mkdtemp(prefix="isaaclab_view_"))
-            self.callback(shutil.rmtree, self.directory, True)
-        self.callback(self._forget_sources)
+            self.callback(self._remove_view, owner)
+            self.callback(self._forget_sources)
+            self.active = True
+        path.parent.mkdir(parents=True, exist_ok=True)
 
     def publish_remote(
         self, reader: contextlib.AbstractContextManager[bytes | ovstorage.LocalDelegate], path: Path, source: str
     ) -> None:
         """Expose a cached remote asset or raw payload at ``path`` for the lease lifetime."""
         payload = self.enter_context(reader)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self.prepare(path)
         if isinstance(payload, ovstorage.LocalDelegate):
             _link_or_copy(Path(payload.path), path)
         else:
@@ -793,11 +808,22 @@ class _AssetLease(contextlib.ExitStack):
 
     def record(self, path: Path, source: str) -> None:
         """Associate ``path`` in this view with its original ``source``."""
-        self.active = True
         key = os.path.abspath(path)
         with _LEASE_SOURCES_LOCK:
             _LEASED_SOURCES[key] = source
         self._sources.append(key)
+
+    def __exit__(self, *exc_details: Any) -> bool:
+        """Release leases and remove this view only from the process that created it."""
+        if os.getpid() != self._pid:
+            return False
+        return super().__exit__(*exc_details)
+
+    def _remove_view(self, owner: BinaryIO) -> None:
+        with FileLock(str(self.directory.parent / "sessions.lock")):
+            _unlock_owner(owner)
+            owner.close()
+            shutil.rmtree(self.directory, ignore_errors=True)
 
     def _forget_sources(self) -> None:
         with _LEASE_SOURCES_LOCK:
