@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import filecmp
 import functools
 import itertools
@@ -13,6 +14,7 @@ import math
 import os
 import shutil
 import tempfile
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
@@ -22,7 +24,7 @@ import numpy as np
 from pxr import Gf, Plug, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdUtils
 
 from ... import cloner
-from ...utils.assets import check_file_path, retrieve_file_path, unmirror_file_path
+from ...utils.assets import _get_asset_source, _lease_file_path, check_file_path
 
 if TYPE_CHECKING:
     from ...scene import InteractiveScene
@@ -364,13 +366,18 @@ class BaseUsdExporter(ABC):
             raise FileNotFoundError(f"Could not open '{path}'.")
         layer = Sdf.Layer.CreateAnonymous(".usda")
         layer.TransferContent(source)
-        UsdUtils.ModifyAssetPaths(
-            layer,
-            lambda asset: (
-                retrieve_file_path(asset) if check_file_path(asset) == 2 else source.ComputeAbsolutePath(asset)
-            ),
-        )
-        return Usd.Stage.Open(layer)
+        with contextlib.ExitStack() as leases:
+            UsdUtils.ModifyAssetPaths(
+                layer,
+                lambda asset: (
+                    leases.enter_context(_lease_file_path(asset))
+                    if check_file_path(asset) == 2
+                    else source.ComputeAbsolutePath(asset)
+                ),
+            )
+            stage = Usd.Stage.Open(layer)
+            weakref.finalize(stage, leases.pop_all().close)
+            return stage
 
     def _get_engine_base(self) -> Any:
         """The base :meth:`read_engine_base` returned when the scene's physics became ready."""
@@ -480,8 +487,8 @@ class BaseUsdExporter(ABC):
 
     def _make_asset_paths_portable(self, layer: Sdf.Layer, export_path: str):
         """Reference the source of cached remote assets, and keep files the run wrote to the temporary directory."""
-        # Cached copies of remote assets exist only on this machine; reference their source instead.
-        UsdUtils.ModifyAssetPaths(layer, lambda asset: unmirror_file_path(asset) or asset)
+        # Leased or cached asset copies exist only for this session/machine; reference their source instead.
+        UsdUtils.ModifyAssetPaths(layer, lambda asset: _get_asset_source(asset) or asset)
         UsdUtils.ModifyAssetPaths(layer, functools.partial(self._copy_temporary_file, export_path=export_path))
         remote = sorted({asset for asset in layer.GetCompositionAssetDependencies() if "://" in asset})
         if remote:
