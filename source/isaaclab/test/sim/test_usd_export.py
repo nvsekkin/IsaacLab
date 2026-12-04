@@ -477,15 +477,13 @@ def test_a_cached_remote_asset_is_referenced_by_its_url_without_opening_it(tmp_p
 
     An import resolves the URL only with a resolver that fetches it, so the export warns about it.
     """
-    import contextlib
-
     url = "https://example.com/Robots/robot.usda"
     source = tmp_path / "source.usda"
     robot = Usd.Stage.CreateNew(str(source))
     robot.SetDefaultPrim(robot.DefinePrim("/Robot", "Xform"))
     robot.Save()
     data = source.read_bytes()
-    monkeypatch.setattr(assets_utils, "_remote_read", contextlib.contextmanager(lambda *_, **__: (yield data)))
+    monkeypatch.setattr(assets_utils, "_remote_read", lambda *_, **__: data)
     cached = Path(assets_utils.retrieve_file_path(url, str(tmp_path / "cache")))
     monkeypatch.setattr(assets_utils, "_remote_read", None)
     stage = Usd.Stage.CreateInMemory()
@@ -500,6 +498,39 @@ def test_a_cached_remote_asset_is_referenced_by_its_url_without_opening_it(tmp_p
     assert f"@{url}@" in exported.read_text()
     assert "Could not open asset" not in capfd.readouterr().err
     assert url in caplog.text
+
+
+def test_exported_local_asset_with_remote_descendant_reopens_with_geometry(tmp_path, monkeypatch):
+    """A local root layer with a remote sublayer exports its authored path and reopens completely localized."""
+    from isaaclab.sim.usd_export.base_usd_exporter import BaseUsdExporter
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(assets_utils, "_OVSTORAGE_STACKS", {})
+    monkeypatch.setattr(assets_utils, "_LEASED_SOURCES", {})
+    monkeypatch.setattr(assets_utils, "_SAVED_SOURCES", {})
+
+    remote_url = "https://example.com/Robots/geom.usda"
+    payloads = {remote_url: b'#usda 1.0\nover "Robot" {\n def Cube "Body" {}\n}\n'}
+    monkeypatch.setattr(assets_utils, "_remote_exists", lambda url: url in payloads)
+    monkeypatch.setattr(assets_utils, "_remote_read", lambda url, **_: payloads[url])
+
+    local_robot = tmp_path / "authored" / "robot.usda"
+    local_robot.parent.mkdir()
+    local_robot.write_text(
+        f'#usda 1.0\n(defaultPrim = "Robot"\n subLayers = [@{remote_url}@])\ndef Xform "Robot" {{}}\n'
+    )
+
+    stage = Usd.Stage.CreateInMemory()
+    stage.DefinePrim("/World/Robot").GetReferences().AddReference(assets_utils.retrieve_file_path(str(local_robot)))
+    exporter = _Exporter(_scene(stage=stage, cable_objects={}))
+    exporter._reduce_stage_to_environment = lambda stage: None
+    exporter.compute_diff = lambda stage: []
+
+    exported_path = exporter.export(str(tmp_path / "out" / "export.usda"))
+    assert f"@{local_robot}@" in Path(exported_path).read_text()
+
+    reopened = BaseUsdExporter.open_stage(exported_path)
+    assert reopened.GetPrimAtPath("/World/Robot/Body").GetTypeName() == "Cube"
 
 
 def test_assets_are_read_from_the_exported_environments_row_or_their_one_row():

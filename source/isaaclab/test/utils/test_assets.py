@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
+import gc
 import hashlib
 import http.server
 import importlib
 import logging
 import os
+import subprocess
+import sys
 import threading
+import tracemalloc
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -201,8 +204,11 @@ _REMOTE_URL = "https://example.com/Assets/Isaac/Robots/example.usd"
 def asset_cache(tmp_path, monkeypatch):
     """Isolate the local asset cache: an empty cache directory and no state from other tests."""
     cache_home = tmp_path / "xdg_cache"
+    temp_home = tmp_path / "temp_dir"
+    temp_home.mkdir()
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
     monkeypatch.setenv("LOCALAPPDATA", str(cache_home))
+    monkeypatch.setattr(assets_utils.tempfile, "gettempdir", lambda: str(temp_home))
     monkeypatch.setattr(assets_utils, "_OVSTORAGE_STACKS", {})
     monkeypatch.setattr(assets_utils, "_LEASED_SOURCES", {})
     monkeypatch.setattr(assets_utils, "_SAVED_SOURCES", {})
@@ -213,12 +219,11 @@ def _serve(monkeypatch, payloads: dict[str, bytes | str | None]) -> None:
     """Fake the asset server: ``payloads`` maps a URL to its bytes/text (``None`` = absent)."""
     monkeypatch.setattr(assets_utils, "_remote_exists", lambda url: payloads.get(url) is not None)
 
-    @contextlib.contextmanager
     def fake_read(url, *, force_download: bool = False, lease: bool = False):
         data = payloads.get(url)
         if data is None:
             raise FileNotFoundError(url)
-        yield data.encode() if isinstance(data, str) else data
+        return data.encode() if isinstance(data, str) else data
 
     monkeypatch.setattr(assets_utils, "_remote_read", fake_read)
 
@@ -325,12 +330,10 @@ def test_retrieve_file_path_retries_incomplete_tree(asset_cache, http_assets, mo
         child_path.write_text('#usda 1.0\ndef Xform "child" {}\n')
         original_read = assets_utils._remote_read
 
-        @contextlib.contextmanager
         def fail_child_once(url, **kwargs):
             if url.endswith("/child.usda"):
                 raise RuntimeError("transfer failed")
-            with original_read(url, **kwargs) as data:
-                yield data
+            return original_read(url, **kwargs)
 
         with monkeypatch.context() as m:
             m.setattr(assets_utils, "_remote_read", fail_child_once)
@@ -388,26 +391,116 @@ def http_assets(tmp_path):
 
 
 def test_http_assets_are_retrieved(asset_cache, http_assets):
-    """Test HTTP assets and their USD dependencies are leased, cleaned up, and read."""
+    """Test USD assets are cleaned up at exit while non-USD checkpoints and sibling outputs persist."""
     from pxr import Usd
 
     served, root = http_assets
     (served / "robot.usda").write_text('#usda 1.0\n(subLayers = [@./base.usda@])\ndef Xform "Robot" {}\n')
     (served / "base.usda").write_text('#usda 1.0\ndef Xform "Base" {}\n')
-    (served / "actuator.pt").write_bytes(b"network weights")
+    (served / "logs" / "exp").mkdir(parents=True)
+    (served / "logs" / "exp" / "model.pt").write_bytes(b"network weights")
 
     assert assets_utils.check_file_path(f"{root}/robot.usda") == 2
-    with assets_utils._lease_file_path(f"{root}/robot.usda") as leased:
-        stage = Usd.Stage.Open(leased)
-        assert stage.GetPrimAtPath("/Robot").IsValid()
-        assert stage.GetPrimAtPath("/Base").IsValid()
-        del stage
-    assert not Path(leased).exists()
-    assert assets_utils.read_file(f"{root}/actuator.pt").read() == b"network weights"
+    leased = assets_utils.retrieve_file_path(f"{root}/robot.usda")
+    stage = Usd.Stage.Open(leased)
+    assert stage.GetPrimAtPath("/Robot").IsValid()
+    assert stage.GetPrimAtPath("/Base").IsValid()
+    assert assets_utils.read_file(f"{root}/logs/exp/model.pt").read() == b"network weights"
     # a missing asset is reported as absent rather than as a download failure
     assert assets_utils.check_file_path(f"{root}/missing.usda") == 0
     with pytest.raises(FileNotFoundError):
         assets_utils.retrieve_file_path(f"{root}/missing.usda")
+
+    # Verify in a subprocess that USD views clean up at exit while non-USD checkpoint outputs survive.
+    env = {
+        **os.environ,
+        "XDG_CACHE_HOME": str(asset_cache / "sub_xdg"),
+        "TMPDIR": str(asset_cache / "sub_tmp"),
+    }
+    (asset_cache / "sub_tmp").mkdir()
+    code = (
+        "import os; from pathlib import Path; from isaaclab.utils.assets import retrieve_file_path; "
+        f"usd = Path(retrieve_file_path({f'{root}/robot.usda'!r})); "
+        f"ckpt = Path(retrieve_file_path({f'{root}/logs/exp/model.pt'!r})); "
+        "artifact = ckpt.parent / 'exported' / 'policy.onnx'; artifact.parent.mkdir(); artifact.write_bytes(b'onnx'); "
+        "print(usd); print(ckpt); print(artifact)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True, env=env)
+    usd_out, ckpt_out, artifact_out = [Path(line) for line in out.stdout.strip().splitlines()]
+    assert not usd_out.exists()
+    assert ckpt_out.read_bytes() == b"network weights"
+    assert artifact_out.read_bytes() == b"onnx"
+
+
+def test_saved_usd_revisions_and_forced_refresh_preserve_isolation_and_release_buffers(asset_cache, tmp_path):
+    """Saved USD trees keep unloaded payloads isolated across revisions; forced refresh bypasses stale ETags."""
+    from pxr import Usd
+
+    served = tmp_path / "served_rev"
+    served.mkdir()
+    fixed_etag: list[str | None] = ['"constant-etag"']
+
+    class _ConstantEtagHandler(http.server.SimpleHTTPRequestHandler):
+        def end_headers(self):
+            if fixed_etag[0] is not None:
+                self.send_header("ETag", fixed_etag[0])
+            super().end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(_ConstantEtagHandler, directory=served)
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        (served / "scene.usda").write_text('#usda 1.0\ndef Xform "Root" (prepend payload = @./payload.usda@) {}\n')
+        (served / "payload.usda").write_text(
+            '#usda 1.0\n(defaultPrim = "Root")\ndef Xform "Root" {\n def Cube "Geom" {}\n}\n'
+        )
+
+        save_dir = str(asset_cache / "saved_revs")
+        first = assets_utils.retrieve_file_path(f"{root}/scene.usda", save_dir)
+        leaf_first = assets_utils.retrieve_file_path(f"{root}/payload.usda", save_dir)
+        stage1 = Usd.Stage.Open(first, Usd.Stage.LoadNone)
+        leaf_stage1 = Usd.Stage.CreateInMemory(Usd.Stage.LoadNone)
+        leaf_stage1.DefinePrim("/Leaf").GetPayloads().AddPayload(leaf_first)
+
+        # Mutate payload in place while keeping the HTTP ETag unchanged; force_download must fetch Sphere
+        # into distinct revision directories without clobbering unloaded Cube payloads.
+        (served / "payload.usda").write_text(
+            '#usda 1.0\n(defaultPrim = "Root")\ndef Xform "Root" {\n def Sphere "Geom" {}\n}\n'
+        )
+        second = assets_utils.retrieve_file_path(f"{root}/scene.usda", save_dir, force_download=True)
+        leaf_second = assets_utils.retrieve_file_path(f"{root}/payload.usda", save_dir, force_download=True)
+        assert second != first and leaf_second != leaf_first
+
+        stage1.Load()
+        leaf_stage1.Load()
+        stage2 = Usd.Stage.Open(second)
+        assert stage1.GetPrimAtPath("/Root/Geom").GetTypeName() == "Cube"
+        assert leaf_stage1.GetPrimAtPath("/Leaf/Geom").GetTypeName() == "Cube"
+        assert stage2.GetPrimAtPath("/Root/Geom").GetTypeName() == "Sphere"
+
+        # Uncacheable multi-MiB download must not stay retained in Python heap memory for the process lease lifetime.
+        fixed_etag[0] = None
+        blob = b"z" * (4 * 1024 * 1024)
+        (served / "uncached.usda").write_bytes(b"#usda 1.0\n# " + blob + b'\ndef Xform "Big" {}\n')
+        del blob
+        gc.collect()
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            assets_utils.retrieve_file_path(f"{root}/uncached.usda")
+            gc.collect()
+            after, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert after - before < 512 * 1024
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_region_profile_reads_through_its_cdn(asset_cache, http_assets, monkeypatch):

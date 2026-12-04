@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import filecmp
 import functools
 import itertools
@@ -14,7 +13,6 @@ import math
 import os
 import shutil
 import tempfile
-import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
@@ -24,7 +22,7 @@ import numpy as np
 from pxr import Gf, Plug, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdUtils
 
 from ... import cloner
-from ...utils.assets import _get_asset_source, _lease_file_path, check_file_path
+from ...utils.assets import _get_asset_source, _is_remote_path, retrieve_file_path
 
 if TYPE_CHECKING:
     from ...scene import InteractiveScene
@@ -361,23 +359,16 @@ class BaseUsdExporter(ABC):
         Returns:
             A stage whose layer references local copies of the remote assets.
         """
-        source = Sdf.Layer.FindOrOpen(path)
+        local_path = retrieve_file_path(path)
+        source = Sdf.Layer.FindOrOpen(local_path)
         if source is None:
             raise FileNotFoundError(f"Could not open '{path}'.")
         layer = Sdf.Layer.CreateAnonymous(".usda")
         layer.TransferContent(source)
-        with contextlib.ExitStack() as leases:
-            UsdUtils.ModifyAssetPaths(
-                layer,
-                lambda asset: (
-                    leases.enter_context(_lease_file_path(asset))
-                    if check_file_path(asset) == 2
-                    else source.ComputeAbsolutePath(asset)
-                ),
-            )
-            stage = Usd.Stage.Open(layer)
-            weakref.finalize(stage, leases.pop_all().close)
-            return stage
+        UsdUtils.ModifyAssetPaths(
+            layer, lambda asset: asset if not asset or _is_remote_path(asset) else source.ComputeAbsolutePath(asset)
+        )
+        return Usd.Stage.Open(layer)
 
     def _get_engine_base(self) -> Any:
         """The base :meth:`read_engine_base` returned when the scene's physics became ready."""
