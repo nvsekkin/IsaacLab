@@ -206,13 +206,19 @@ def asset_cache(tmp_path, monkeypatch):
     cache_home = tmp_path / "xdg_cache"
     temp_home = tmp_path / "temp_dir"
     temp_home.mkdir()
+    process_leases: dict[tuple[int, Path], assets_utils._AssetLease] = {}
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
     monkeypatch.setenv("LOCALAPPDATA", str(cache_home))
     monkeypatch.setattr(assets_utils.tempfile, "gettempdir", lambda: str(temp_home))
     monkeypatch.setattr(assets_utils, "_OVSTORAGE_STACKS", {})
     monkeypatch.setattr(assets_utils, "_LEASED_SOURCES", {})
     monkeypatch.setattr(assets_utils, "_SAVED_SOURCES", {})
-    return tmp_path
+    monkeypatch.setattr(assets_utils, "_PROCESS_LEASES", process_leases)
+    try:
+        yield tmp_path
+    finally:
+        for lease in list(process_leases.values()):
+            lease.close()
 
 
 def _serve(monkeypatch, payloads: dict[str, bytes | str | None]) -> None:
@@ -391,7 +397,7 @@ def http_assets(tmp_path):
 
 
 def test_http_assets_are_retrieved(asset_cache, http_assets):
-    """Test USD views clean up at exit while non-USD downloads and sibling outputs persist."""
+    """Test USD views clean up at exit, missing local/custom-scheme refs stay intact, and non-USD downloads persist."""
     from pxr import Usd
 
     served, root = http_assets
@@ -400,8 +406,32 @@ def test_http_assets_are_retrieved(asset_cache, http_assets):
     (served / "logs" / "exp").mkdir(parents=True)
     (served / "logs" / "exp" / "model.pt").write_bytes(b"network weights")
 
+    # Local USD with unresolved local file, bare MDL module, and non-OVStorage URI scheme must not enter OVStorage.
+    local_scene = asset_cache / "local_scene.usda"
+    local_scene.write_text(
+        f'#usda 1.0\n(subLayers = [@{root}/robot.usda@])\ndef Xform "Local" {{\n'
+        " asset optional = @missing.png@\n"
+        " asset anchored = @./missing.png@\n"
+        " asset houdini = @opdef:/Lop/sopcreate?mesh@\n"
+        " asset shader = @OmniPBR.mdl@\n"
+        "}\n"
+    )
+    assert assets_utils.check_file_path(str(asset_cache / "missing.png")) == 0
+    assert assets_utils.check_file_path("missing.png") == 0
+    assert assets_utils.check_file_path("OmniPBR.mdl") == 0
+    assert assets_utils.check_file_path("opdef:/Lop/sopcreate?mesh") == 0
+    localized_local = assets_utils.retrieve_file_path(str(local_scene))
+    local_stage = Usd.Stage.Open(localized_local)
+    local_prim = local_stage.GetPrimAtPath("/Local")
+    assert local_prim.IsValid() and local_stage.GetPrimAtPath("/Robot").IsValid()
+    assert local_prim.GetAttribute("optional").Get().path == "missing.png"
+    assert local_prim.GetAttribute("anchored").Get().path == str(asset_cache / "missing.png")
+    assert local_prim.GetAttribute("houdini").Get().path == "opdef:/Lop/sopcreate?mesh"
+    assert local_prim.GetAttribute("shader").Get().path == "OmniPBR.mdl"
+
     assert assets_utils.check_file_path(f"{root}/robot.usda") == 2
     leased = assets_utils.retrieve_file_path(f"{root}/robot.usda")
+    assert assets_utils.retrieve_file_path(f"{root}/robot.usda") == leased
     stage = Usd.Stage.Open(leased)
     assert stage.GetPrimAtPath("/Robot").IsValid()
     assert stage.GetPrimAtPath("/Base").IsValid()
@@ -409,6 +439,8 @@ def test_http_assets_are_retrieved(asset_cache, http_assets):
     assert assets_utils.check_file_path(f"{root}/missing.usda") == 0
     with pytest.raises(FileNotFoundError):
         assets_utils.retrieve_file_path(f"{root}/missing.usda")
+    with pytest.raises(FileNotFoundError):
+        assets_utils.read_file("missing.png")
 
     env = {
         **os.environ,
@@ -431,7 +463,7 @@ def test_http_assets_are_retrieved(asset_cache, http_assets):
 
 
 def test_saved_usd_revisions_and_forced_refresh_preserve_isolation_and_release_buffers(asset_cache, tmp_path):
-    """Saved USD trees keep unloaded payloads isolated across revisions; forced refresh bypasses stale ETags."""
+    """Saved USD trees isolate revisions, repair deleted files, refresh stale ETags, and stream cold downloads."""
     from pxr import Usd
 
     served = tmp_path / "served_rev"
@@ -457,43 +489,74 @@ def test_saved_usd_revisions_and_forced_refresh_preserve_isolation_and_release_b
         (served / "payload.usda").write_text(
             '#usda 1.0\n(defaultPrim = "Root")\ndef Xform "Root" {\n def Cube "Geom" {}\n}\n'
         )
+        (served / "weights.bin").write_bytes(b"v1-weights")
 
         save_dir = str(asset_cache / "saved_revs")
         first = assets_utils.retrieve_file_path(f"{root}/scene.usda", save_dir)
         leaf_first = assets_utils.retrieve_file_path(f"{root}/payload.usda", save_dir)
+        weights_saved = assets_utils.retrieve_file_path(f"{root}/weights.bin", save_dir)
+        assert assets_utils.read_file(f"{root}/weights.bin").read() == b"v1-weights"
         stage1 = Usd.Stage.Open(first, Usd.Stage.LoadNone)
         leaf_stage1 = Usd.Stage.CreateInMemory(Usd.Stage.LoadNone)
         leaf_stage1.DefinePrim("/Leaf").GetPayloads().AddPayload(leaf_first)
 
-        # Forced refresh fetches updated content despite unchanged ETag without overwriting unloaded payloads.
+        # Forced refresh updates the active cache despite unchanged ETag without overwriting unloaded USD revisions.
         (served / "payload.usda").write_text(
             '#usda 1.0\n(defaultPrim = "Root")\ndef Xform "Root" {\n def Sphere "Geom" {}\n}\n'
         )
+        (served / "weights.bin").write_bytes(b"v2-weights")
         second = assets_utils.retrieve_file_path(f"{root}/scene.usda", save_dir, force_download=True)
         leaf_second = assets_utils.retrieve_file_path(f"{root}/payload.usda", save_dir, force_download=True)
+        assert (
+            Path(assets_utils.retrieve_file_path(f"{root}/weights.bin", save_dir, force_download=True)).read_bytes()
+            == b"v2-weights"
+        )
         assert second != first and leaf_second != leaf_first
+
+        # Subsequent ordinary reads and retrievals keep the refreshed content rather than reverting to stale cache.
+        assert assets_utils.read_file(f"{root}/weights.bin").read() == b"v2-weights"
+        assert (
+            Path(assets_utils.retrieve_file_path(weights_saved, save_dir, force_download=False)).read_bytes()
+            == b"v2-weights"
+        )
+        assert assets_utils.retrieve_file_path(f"{root}/scene.usda", save_dir, force_download=False) == second
+
+        # Deleting a file inside an existing saved bundle is repaired on retrieval.
+        os.remove(second)
+        assert not os.path.exists(second)
+        repaired = assets_utils.retrieve_file_path(f"{root}/scene.usda", save_dir, force_download=True)
+        assert repaired == second and os.path.isfile(repaired)
 
         stage1.Load()
         leaf_stage1.Load()
-        stage2 = Usd.Stage.Open(second)
+        stage2 = Usd.Stage.Open(repaired)
         assert stage1.GetPrimAtPath("/Root/Geom").GetTypeName() == "Cube"
         assert leaf_stage1.GetPrimAtPath("/Leaf/Geom").GetTypeName() == "Cube"
         assert stage2.GetPrimAtPath("/Root/Geom").GetTypeName() == "Sphere"
 
-        # Uncached multi-MiB payloads are not retained on the active lease.
-        fixed_etag[0] = None
-        blob = b"z" * (4 * 1024 * 1024)
+        # Cold multi-MiB retrievals stream through disk without buffering the payload in Python memory.
+        blob = b"z" * (8 * 1024 * 1024)
+        (served / "stream_etag.bin").write_bytes(blob)
         (served / "uncached.usda").write_bytes(b"#usda 1.0\n# " + blob + b'\ndef Xform "Big" {}\n')
         del blob
         gc.collect()
         tracemalloc.start()
         try:
+            tracemalloc.reset_peak()
+            streamed = assets_utils.retrieve_file_path(f"{root}/stream_etag.bin", save_dir)
+            _, peak_etag = tracemalloc.get_traced_memory()
+
+            fixed_etag[0] = None
             before, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
             assets_utils.retrieve_file_path(f"{root}/uncached.usda")
             gc.collect()
-            after, _ = tracemalloc.get_traced_memory()
+            after, peak_no_etag = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
+        assert Path(streamed).stat().st_size == 8 * 1024 * 1024
+        assert peak_etag < 2 * 1024 * 1024
+        assert peak_no_etag < 2 * 1024 * 1024
         assert after - before < 512 * 1024
     finally:
         server.shutdown()
@@ -511,35 +574,71 @@ def test_region_profile_reads_through_its_cdn(asset_cache, http_assets, monkeypa
     assert assets_utils.read_file("https://bucket.invalid/Assets/robot.usda").read().startswith(b"#usda 1.0")
 
 
-def test_read_file_revalidates_and_serves_offline_from_byte_cache(asset_cache, tmp_path):
-    """Test ByteCache serves unchanged assets without GET, refetches on ETag change, and works offline."""
+@pytest.mark.parametrize("strong_etag", [True, False], ids=["strong-etag", "last-modified-only"])
+def test_read_file_revalidates_and_serves_offline_from_byte_cache(asset_cache, tmp_path, strong_etag):
+    """Test cached assets revalidate via HEAD without GET, refetch on revision change, and work offline."""
+    from pxr import Usd
+
     served = tmp_path / "served_cache"
     served.mkdir()
     payload_file = served / "weights.bin"
     payload_file.write_bytes(b"cached bytes")
+    (served / "model.usda").write_text('#usda 1.0\n(subLayers = [@./part.usda@])\ndef Xform "Model" {}\n')
+    (served / "part.usda").write_text('#usda 1.0\ndef Cube "Part" {}\n')
     requests_log: list[tuple[str, str]] = []
-    handler = type("_TrackedHandler", (_QuietHandler,), {"requests": requests_log})
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(handler, directory=served))
+
+    class _NoEtagTrackedHandler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            requests_log.append(("GET", self.path))
+            super().do_GET()
+
+        def do_HEAD(self):
+            requests_log.append(("HEAD", self.path))
+            super().do_HEAD()
+
+        def log_message(self, format, *args):
+            pass
+
+    base_handler = (
+        type("_TrackedHandler", (_QuietHandler,), {"requests": requests_log}) if strong_etag else _NoEtagTrackedHandler
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(base_handler, directory=served))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_address[1]}/weights.bin"
+    root = f"http://127.0.0.1:{server.server_address[1]}"
+    url = f"{root}/weights.bin"
+    usd_url = f"{root}/model.usda"
+    save_dir = str(asset_cache / "saved_offline")
     try:
         assert assets_utils.read_file(url).read() == b"cached bytes"
         requests_log.clear()
 
-        # Unchanged ETag revalidates via HEAD without GET.
+        # Unchanged revision revalidates via HEAD without GET.
         assert assets_utils.read_file(url).read() == b"cached bytes"
         assert [method for method, _ in requests_log] == ["HEAD"]
 
-        # Updated ETag triggers GET.
-        payload_file.write_bytes(b"fresh bytes")
-        assert assets_utils.read_file(url).read() == b"fresh bytes"
+        requests_log.clear()
+        saved_weights = assets_utils.retrieve_file_path(url, save_dir)
+        assert Path(saved_weights).read_bytes() == b"cached bytes"
+        assert [method for method, _ in requests_log] == ["HEAD"]
+
+        saved_usd = assets_utils.retrieve_file_path(usd_url, save_dir)
+        stage = Usd.Stage.Open(saved_usd)
+        assert stage.GetPrimAtPath("/Part").IsValid()
+
+        # Updated revision triggers GET.
+        payload_file.write_bytes(b"updated fresh bytes")
+        assert assets_utils.read_file(url).read() == b"updated fresh bytes"
+        assert Path(assets_utils.retrieve_file_path(url, save_dir)).read_bytes() == b"updated fresh bytes"
     finally:
         server.shutdown()
         server.server_close()
 
-    # Offline fallback serves cached bytes.
+    # Offline fallback serves cached bytes, saved copies, and USD dependency trees.
     assert assets_utils.check_file_path(url) == 2
-    assert assets_utils.read_file(url).read() == b"fresh bytes"
+    assert assets_utils.read_file(url).read() == b"updated fresh bytes"
+    assert Path(assets_utils.retrieve_file_path(url, save_dir)).read_bytes() == b"updated fresh bytes"
+    offline_stage = Usd.Stage.Open(assets_utils.retrieve_file_path(usd_url))
+    assert offline_stage.GetPrimAtPath("/Part").IsValid()
 
 
 def test_retrieve_file_path_serializes_cold_cache_population(asset_cache, http_assets):

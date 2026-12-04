@@ -22,6 +22,7 @@ import errno
 import functools
 import hashlib
 import io
+import json
 import logging
 import ntpath
 import os
@@ -49,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 # USDZ packages own their internal dependency layout and must not be rewritten.
 _USD_EXTENSIONS = {".usd", ".usda", ".usdc"}
+_OVSTORAGE_SCHEMES = {"http", "https", "omniverse"}
 
 
 _KIT_EXPERIENCE_PATH = str(ISAACLAB_ROOT / "apps" / "isaaclab.python.kit")
@@ -157,6 +159,12 @@ _LEASED_SOURCES: dict[str, str] = {}
 _SAVED_SOURCES: dict[str, tuple[str, str]] = {}
 """Original source and ``download_dir`` of each caller-saved asset copy."""
 
+_PROCESS_LEASES_LOCK = threading.Lock()
+"""Guards process-scoped asset view leases."""
+
+_PROCESS_LEASES: dict[tuple[int, Path], _AssetLease] = {}
+"""Active shared asset view lease per ``(pid, views_dir)``."""
+
 
 @functools.cache
 def _ovstorage_loop() -> ovstorage.OwnedLoop:
@@ -176,19 +184,18 @@ def _cache_directory() -> Path:
     return base / "isaaclab" / "ovstorage"
 
 
-def _ovstorage_stack(url: str, *, cache_bytes: bool = False) -> ovstorage.LayerBase:
+def _ovstorage_stack(url: str) -> ovstorage.LayerBase:
     """Return the OVStorage stack serving ``url``'s origin, building it on first use."""
     parsed = urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     cache_dir = None
-    if cache_bytes:
-        try:
-            root = _cache_directory()
-            (root / "blobs").mkdir(parents=True, exist_ok=True)
-            (root / "state").mkdir(parents=True, exist_ok=True)
-            cache_dir = str(root)
-        except OSError as exc:
-            logger.debug("Unable to create the OVStorage cache directory: %s", exc)
+    try:
+        root = _cache_directory()
+        (root / "blobs").mkdir(parents=True, exist_ok=True)
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        cache_dir = str(root)
+    except OSError as exc:
+        logger.debug("Unable to create the OVStorage cache directory: %s", exc)
     key = (origin, cache_dir)
     with _OVSTORAGE_LOCK:
         if key not in _OVSTORAGE_STACKS:
@@ -210,10 +217,10 @@ def _ovstorage_stack(url: str, *, cache_bytes: bool = False) -> ovstorage.LayerB
             )
             if cache_dir:
                 root = Path(cache_dir)
-                stack = stack.wrapper(_CacheReads(name="reads", layer_type="wrapper", inner="redirects")).wrapper(
+                stack = stack.wrapper(_CacheInvalidator(name="guard", layer_type="wrapper", inner="redirects")).wrapper(
                     ByteCache(
                         "cache",
-                        "reads",
+                        "guard",
                         {
                             "cache_root": ovstorage.ConfigValue.string(str(root / "blobs")),
                             "state_root": ovstorage.ConfigValue.string(str(root / "state")),
@@ -230,34 +237,118 @@ def _ovstorage_stack(url: str, *, cache_bytes: bool = False) -> ovstorage.LayerB
         return _OVSTORAGE_STACKS[key]
 
 
+def _info_revision(info: ovstorage.Info) -> dict[str, Any]:
+    """Extract comparable revision metadata from ``info``."""
+    return {
+        "etag": info.etag or "",
+        "version": info.version or "",
+        "size": info.size or 0,
+        "modified_time": str(info.mtime_unix_nanos or ""),
+    }
+
+
+def _fallback_paths(url: str) -> tuple[Path, Path, Path]:
+    """Return ``(blob, metadata, lock)`` paths for non-strong-ETag caching of ``url``."""
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    directory = _cache_directory() / "fallback" / digest[:2]
+    return directory / digest, directory / f"{digest}.json", directory / f"{digest}.lock"
+
+
+def _fallback_matches(meta: Path, info: ovstorage.Info) -> bool:
+    """Return whether recorded fallback metadata at ``meta`` matches ``info``."""
+    remote = _info_revision(info)
+    if not any(remote.values()):
+        return True
+    try:
+        return json.loads(meta.read_text(encoding="utf-8")) == remote
+    except (OSError, ValueError):
+        return False
+
+
+def _store_fallback(source: Path, info: ovstorage.Info, url: str) -> Path | None:
+    """Store a streamed download without a strong ETag in the bounded fallback cache."""
+    blob, meta, lock = _fallback_paths(url)
+    try:
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(lock)):
+            temp_blob = blob.with_name(f"{blob.name}.{uuid.uuid4().hex}.partial")
+            temp_meta = meta.with_name(f"{meta.name}.{uuid.uuid4().hex}.partial")
+            try:
+                shutil.copyfile(source, temp_blob)
+                temp_meta.write_text(json.dumps(_info_revision(info)), encoding="utf-8")
+                os.replace(temp_blob, blob)
+                os.replace(temp_meta, meta)
+            finally:
+                temp_blob.unlink(missing_ok=True)
+                temp_meta.unlink(missing_ok=True)
+        _evict_fallback_cache(keep=blob)
+        return blob
+    except OSError as exc:
+        logger.debug("Unable to store fallback cache entry for '%s': %s", url, exc)
+        return None
+
+
+def _evict_fallback_cache(keep: Path) -> None:
+    """Evict least-recently-used fallback blobs when total size exceeds ``_OVSTORAGE_CACHE_MAX_BYTES``."""
+    root = _cache_directory() / "fallback"
+    try:
+        entries = []
+        total = 0
+        for candidate in root.rglob("*"):
+            if candidate.suffix or not re.fullmatch(r"[0-9a-f]{64}", candidate.name) or not candidate.is_file():
+                continue
+            stat = candidate.stat()
+            total += stat.st_size
+            entries.append((stat.st_mtime_ns, stat.st_size, candidate))
+    except OSError:
+        return
+    if total <= _OVSTORAGE_CACHE_MAX_BYTES:
+        return
+    for _, size, candidate in sorted(entries, key=lambda item: item[0]):
+        if total <= _OVSTORAGE_CACHE_MAX_BYTES:
+            break
+        if candidate == keep:
+            continue
+        with contextlib.suppress(OSError, TimeoutError), FileLock(f"{candidate}.lock", timeout=0):
+            candidate.unlink(missing_ok=True)
+            candidate.with_suffix(".json").unlink(missing_ok=True)
+            total -= size
+
+
+def _saved_offline_copy(url: str) -> Path | None:
+    """Return a cached fallback blob or verbatim saved non-USD copy for ``url`` when offline."""
+    blob, _, _ = _fallback_paths(url)
+    if blob.is_file():
+        return blob
+    default_mirror = _mirror_target(url, Path(tempfile.gettempdir()))
+    if default_mirror.is_file():
+        return default_mirror
+    with _LEASE_SOURCES_LOCK:
+        saved_items = list(_SAVED_SOURCES.items())
+    for local_path, (source, _) in saved_items:
+        if source == url and Path(local_path).suffix.lower() not in _USD_EXTENSIONS and os.path.isfile(local_path):
+            return Path(local_path)
+    return None
+
+
 def _remote_exists(url: str) -> bool:
-    """Return whether ``url`` exists on the remote server or in the local byte cache."""
+    """Return whether ``url`` exists on the remote server or in a local asset cache."""
+    if not _is_ovstorage_url(url):
+        return False
     url = url.replace(os.sep, "/")
     try:
-        _ovstorage_run(_ovstorage_stack(url, cache_bytes=True).stat(url))
+        _ovstorage_run(_ovstorage_stack(url).stat(url))
         return True
     except ovstorage.NotFoundError:
         return False
     except ovstorage.Error:
-        with contextlib.suppress(FileNotFoundError, RuntimeError):
-            delegate = _open_cached_delegate(url)
-            if delegate is not None:
-                _close_delegate(delegate)
-                return True
+        if _saved_offline_copy(url) is not None:
+            return True
+        with contextlib.suppress(ovstorage.Error):
+            delegate = _ovstorage_run(_ovstorage_stack(url).materialize(url))
+            _close_delegate(delegate)
+            return True
         return False
-
-
-def _open_cached_delegate(url: str) -> ovstorage.LocalDelegate | None:
-    """Pin and return a ``ByteCache`` local delegate for ``url``, or ``None`` on cache miss."""
-    stack = _ovstorage_stack(url, cache_bytes=True)
-    try:
-        return _ovstorage_run(stack.materialize(url))
-    except ovstorage.NotFoundError as exc:
-        raise FileNotFoundError(f"Unable to find the file: {url}") from exc
-    except ovstorage.UnsupportedError:
-        return None
-    except ovstorage.Error as exc:
-        raise RuntimeError(f"Unable to copy file: '{url}' ({exc})") from exc
 
 
 def _close_delegate(delegate: ovstorage.LocalDelegate) -> None:
@@ -265,30 +356,78 @@ def _close_delegate(delegate: ovstorage.LocalDelegate) -> None:
     _ovstorage_run(delegate.__aexit__(None, None, None))
 
 
-def _remote_read(url: str, *, force_download: bool = False, lease: bool = False) -> bytes | ovstorage.LocalDelegate:
-    """Read ``url``, returning a pinned ``LocalDelegate`` when ``lease`` is true and cacheable."""
+def _remote_read(
+    url: str, *, force_download: bool = False, lease: bool = False
+) -> bytes | Path | ovstorage.LocalDelegate:
+    """Fetch ``url`` via OVStorage, returning a disk-backed handle when ``lease`` is true."""
+    if not _is_ovstorage_url(url):
+        raise FileNotFoundError(f"Unable to find the file: {url}")
     url = url.replace(os.sep, "/")
-    if not force_download:
-        delegate = _open_cached_delegate(url)
-        if delegate is not None:
-            if lease:
-                return delegate
-            try:
-                return Path(delegate.path).read_bytes()
-            finally:
-                _close_delegate(delegate)
-    stack = _ovstorage_stack(url, cache_bytes=not force_download)
+    blob, meta, lock = _fallback_paths(url)
     try:
-        data, info = _ovstorage_run(stack.read_bytes(url))
+        stack = _ovstorage_stack(url)
+        if force_download:
+            with _PROCESS_LEASES_LOCK:
+                active_leases = list(_PROCESS_LEASES.values())
+            for active_lease in active_leases:
+                active_lease.invalidate_source(url)
+            with contextlib.suppress(ovstorage.Error):
+                _ovstorage_run(stack.delete(url))
+        elif blob.is_file():
+            try:
+                info = _ovstorage_run(stack.stat(url))
+            except ovstorage.NotFoundError as exc:
+                raise FileNotFoundError(f"Unable to find the file: {url}") from exc
+            except ovstorage.Error:
+                with contextlib.suppress(OSError):
+                    os.utime(blob, None)
+                return blob if lease else blob.read_bytes()
+            if getattr(info, "etag_strength", None) == "strong":
+                with contextlib.suppress(OSError), FileLock(str(lock)):
+                    blob.unlink(missing_ok=True)
+                    meta.unlink(missing_ok=True)
+            elif _fallback_matches(meta, info):
+                with contextlib.suppress(OSError):
+                    os.utime(blob, None)
+                return blob if lease else blob.read_bytes()
+
+        delegate = _ovstorage_run(stack.materialize(url))
+    except FileNotFoundError:
+        raise
     except ovstorage.NotFoundError as exc:
+        if force_download:
+            with contextlib.suppress(OSError), FileLock(str(lock)):
+                blob.unlink(missing_ok=True)
+                meta.unlink(missing_ok=True)
         raise FileNotFoundError(f"Unable to find the file: {url}") from exc
     except ovstorage.Error as exc:
+        if not force_download:
+            offline = _saved_offline_copy(url)
+            if offline is not None:
+                return offline if lease else offline.read_bytes()
         raise RuntimeError(f"Unable to copy file: '{url}' ({exc})") from exc
-    if lease and not force_download and getattr(info, "etag_strength", None) == "strong":
-        delegate = _open_cached_delegate(url)
-        if delegate is not None:
+
+    if getattr(delegate.info, "etag_strength", None) == "strong":
+        if lease:
             return delegate
-    return data
+        try:
+            return Path(delegate.path).read_bytes()
+        finally:
+            _close_delegate(delegate)
+
+    try:
+        stored = _store_fallback(Path(delegate.path), delegate.info, url)
+        if stored is not None:
+            return stored if lease else stored.read_bytes()
+        if not lease:
+            return Path(delegate.path).read_bytes()
+    except BaseException:
+        _close_delegate(delegate)
+        raise
+    else:
+        if not lease or stored is not None:
+            _close_delegate(delegate)
+    return delegate
 
 
 def _resolve_asset_root() -> str:
@@ -384,7 +523,7 @@ def check_file_path(path: str) -> Literal[0, 1, 2]:
     if os.path.isfile(path):
         return 1
 
-    return 2 if _remote_exists(path) else 0
+    return 2 if _is_ovstorage_url(path) and _remote_exists(path) else 0
 
 
 def retrieve_file_path(path: str, download_dir: str | None = None, force_download: bool = False) -> str:
@@ -408,16 +547,12 @@ def retrieve_file_path(path: str, download_dir: str | None = None, force_downloa
         FileNotFoundError: When the requested file cannot be resolved or found.
         RuntimeError: When a download fails or a resolved USD copy cannot be saved.
     """
-    with contextlib.ExitStack() as lifetime:
-        lease = lifetime.enter_context(_AssetLease())
-        result, effective_dir = _localize(path, lease, download_dir, force_download)
-        if lease.active and effective_dir is None:
-            atexit.register(lifetime.pop_all().close)
-        return result
+    with _AssetLease() as stage_lease:
+        return _localize(path, stage_lease, download_dir, force_download)
 
 
-def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_download: bool) -> tuple[str, str | None]:
-    """Localize ``path`` into ``lease`` and optionally save a caller-owned copy to ``download_dir``."""
+def _resolve_localization_target(path: str, download_dir: str | None) -> tuple[str, str | None, str]:
+    """Unwrap leased or saved asset paths to their canonical source and destination directory."""
     abs_path = os.path.abspath(path)
     with _LEASE_SOURCES_LOCK:
         if abs_path in _LEASED_SOURCES:
@@ -431,33 +566,68 @@ def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_dow
     root_suffix = os.path.splitext(root_name)[1].lower()
     if root_suffix not in _USD_EXTENSIONS and root_suffix != ".usdz" and _is_remote_path(root) and download_dir is None:
         download_dir = tempfile.gettempdir()
+    return root, download_dir, root_suffix
+
+
+def _recover_saved_offline(abs_path: str, root: str, root_suffix: str, download_dir: str | None) -> str | None:
+    """Return an intact caller-saved copy when an unforced refresh fails while offline."""
+    if abs_path in _SAVED_SOURCES and os.path.isfile(abs_path):
+        return abs_path
+    if download_dir is not None and root_suffix not in _USD_EXTENSIONS and root_suffix != ".usdz":
+        resolved_dir = Path(download_dir).resolve()
+        existing = _mirror_target(root, resolved_dir)
+        if existing.is_file():
+            with _LEASE_SOURCES_LOCK:
+                _SAVED_SOURCES[os.path.abspath(existing)] = (root, str(resolved_dir))
+            return str(existing)
+    return None
+
+
+def _fetch_local_source(source: str, index: int, lease: _AssetLease, *, force_download: bool) -> tuple[str, bool]:
+    """Return ``(local_path, is_remote)`` for ``source``, staging remote assets into ``lease``."""
+    remote = _is_remote_path(source)
+    if remote:
+        if not _is_ovstorage_url(source):
+            raise FileNotFoundError(f"Unable to find the file: {source}")
+        name = posixpath.basename(urlparse(source).path) or "asset"
+        local_path = str(lease.directory / "raw" / str(index) / name)
+        lease.publish_remote(_remote_read(source, force_download=force_download, lease=True), Path(local_path), source)
+        return local_path, True
+    if not os.path.isfile(source):
+        raise FileNotFoundError(f"Unable to find the file: {source}")
+    return source, False
+
+
+def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_download: bool) -> str:
+    """Localize ``path`` via ``lease`` into either ``download_dir`` or the process view lease."""
+    abs_path = os.path.abspath(path)
+    root, download_dir, root_suffix = _resolve_localization_target(path, download_dir)
+    resolver_context = None
     if root_suffix in _USD_EXTENSIONS:
         from pxr import Ar, Sdf, UsdShade, UsdUtils  # noqa: PLC0415
 
         resolver = Ar.GetResolver()
+        resolver_context = resolver.GetCurrentContext()
         if not _is_remote_path(root):
             resolved = resolver.Resolve(root)
             if not resolved:
                 raise FileNotFoundError(f"Unable to resolve the file: {root}")
             root = str(resolved)
     root = root.replace(os.sep, "/") if _is_remote_path(root) else os.path.abspath(root)
+    if force_download and _is_ovstorage_url(root):
+        _process_lease().invalidate_source(root)
+    elif download_dir is None and not force_download and _is_ovstorage_url(root) and root_suffix in _USD_EXTENSIONS:
+        cached = _process_lease().lookup_bundle(root, resolver_context)
+        if cached is not None:
+            return cached
     localized: dict[str, str] = {}
+    incomplete_remote = False
     view_dir = str(lease.directory)
 
     def localize(source: str) -> str:
         if source in localized:
             return localized[source]
-        remote = _is_remote_path(source)
-        if remote:
-            name = posixpath.basename(urlparse(source).path) or "asset"
-            local_path = str(lease.directory / "raw" / str(len(localized)) / name)
-            lease.publish_remote(
-                _remote_read(source, force_download=force_download, lease=True), Path(local_path), source
-            )
-        else:
-            if not os.path.isfile(source):
-                raise FileNotFoundError(f"Unable to find the file: {source}")
-            local_path = source
+        local_path, remote = _fetch_local_source(source, len(localized), lease, force_download=force_download)
 
         suffix = os.path.splitext(local_path)[1].lower()
         localized[source] = local_path
@@ -475,7 +645,7 @@ def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_dow
         changed = False
 
         def rewrite(ref: str) -> str:
-            nonlocal changed
+            nonlocal changed, incomplete_remote
             if not ref:
                 return ref
             dependency = _resolve_reference_url(source, ref)
@@ -488,14 +658,19 @@ def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_dow
             else:
                 if not _is_remote_path(dependency):
                     dependency = str(resolver.Resolve(identifier)) or identifier
-                exists = check_file_path(dependency)
                 if ref.endswith(".mdl"):
                     # Keep native module names; anchor explicit paths to the source, not the download mirror.
+                    exists = check_file_path(dependency)
+                    if not exists and _is_ovstorage_url(dependency):
+                        incomplete_remote = True
                     resolved = dependency if exists or identifier != ref else identifier
-                elif exists:
-                    resolved = localize(dependency)
                 else:
-                    resolved = dependency
+                    try:
+                        resolved = localize(dependency)
+                    except FileNotFoundError:
+                        if _is_ovstorage_url(dependency):
+                            incomplete_remote = True
+                        resolved = dependency
             changed |= resolved != (_resolve_reference_url(local_path, ref) if remote else dependency)
             if resolved.startswith(view_dir + os.sep):
                 return os.path.relpath(resolved, os.path.dirname(output)).replace(os.sep, "/")
@@ -515,15 +690,22 @@ def _localize(path: str, lease: _AssetLease, download_dir: str | None, force_dow
 
     report_activity("Loading assets")
     try:
-        result = localize(root)
-        if download_dir is not None and Path(result).is_relative_to(lease.directory):
-            result = _save_download(
-                Path(result),
-                lease.directory,
-                Path(download_dir).resolve(),
-                [Path(p) for p in localized.values() if Path(p).is_relative_to(lease.directory)],
-            )
-        return result, download_dir
+        try:
+            result = localize(root)
+        except RuntimeError:
+            if not force_download:
+                recovered = _recover_saved_offline(abs_path, root, root_suffix, download_dir)
+                if recovered is not None:
+                    return recovered
+            raise
+        if not Path(result).is_relative_to(lease.directory):
+            return result
+        files = [Path(p) for p in localized.values() if Path(p).is_relative_to(lease.directory)]
+        if download_dir is not None:
+            return _save_download(Path(result), lease.directory, Path(download_dir).resolve(), files)
+        cache_key = (root, resolver_context) if _is_ovstorage_url(root) and not incomplete_remote else None
+        remote_urls = frozenset(source for source in localized if _is_ovstorage_url(source))
+        return _process_lease().publish_bundle(Path(result), lease, files, cache_key=cache_key, remote_urls=remote_urls)
     finally:
         report_activity(None)
 
@@ -543,7 +725,7 @@ def read_file(path: str) -> io.BytesIO:
     if os.path.isfile(path):
         with open(path, "rb") as f:
             return io.BytesIO(f.read())
-    if not _is_remote_path(path):
+    if not _is_ovstorage_url(path):
         raise FileNotFoundError(f"Unable to find the file: {path}")
     data = _remote_read(path)
     return io.BytesIO(bytes(data))
@@ -637,42 +819,88 @@ def _is_remote_path(path: str) -> bool:
     return len(urlparse(path).scheme) > 1 and not os.path.isabs(path)
 
 
-def _save_download(root: Path, view: Path, directory: Path, files: Sequence[Path]) -> str:
-    """Copy a localized asset or rewritten USD tree from ``view`` into caller-owned ``directory``."""
-    source = _get_asset_source(str(root))
-    if root.suffix.lower() not in _USD_EXTENSIONS and root.suffix.lower() != ".usdz":
-        url = urlparse(source.replace(os.sep, "/"))
-        parts = [url.scheme, url.netloc.replace(":", "_"), *url.path.strip("/").split("/")]
-        if any(part in {"", ".", ".."} or ntpath.basename(part) != part for part in parts):
-            parts = [hashlib.sha256(source.encode()).hexdigest()[:16], root.name]
-        target = directory.joinpath(*parts)
-        _atomic_copy(root, target)
-        with _LEASE_SOURCES_LOCK:
-            _SAVED_SOURCES[os.path.abspath(target)] = (source, str(directory))
-        return str(target)
+def _is_ovstorage_url(path: str) -> bool:
+    """Return whether ``path`` addresses a remote URL scheme and authority served by OVStorage."""
+    if os.path.isabs(path):
+        return False
+    parsed = urlparse(path.replace(os.sep, "/"))
+    return parsed.scheme.lower() in _OVSTORAGE_SCHEMES and bool(parsed.netloc)
 
+
+def _mirror_target(source: str, directory: Path) -> Path:
+    """Return the caller-owned mirror file path for a non-USD remote ``source`` under ``directory``."""
+    url = urlparse(source.replace(os.sep, "/"))
+    name = posixpath.basename(url.path) or "asset"
+    parts = [url.scheme, url.netloc.replace(":", "_"), *url.path.strip("/").split("/")]
+    if any(part in {"", ".", ".."} or ntpath.basename(part) != part for part in parts):
+        parts = [hashlib.sha256(source.encode()).hexdigest()[:16], name]
+    return directory.joinpath(*parts)
+
+
+def _publish_bundle(
+    root: Path, view: Path, directory: Path, files: Sequence[Path], *, copy_files: bool
+) -> tuple[Path, dict[Path, str], bool]:
+    """Publish or repair a content-addressed USD bundle under ``directory``."""
     ordered = sorted(set(files))
     sources = {path: _get_asset_source(str(path)) for path in ordered}
+    file_hashes: dict[Path, bytes] = {}
     digest = hashlib.sha256()
     for path in ordered:
         digest.update(os.fsencode(path.relative_to(view).as_posix()) + b"\0")
         digest.update(os.fsencode(sources[path]) + b"\0")
         with path.open("rb") as stream:
-            digest.update(hashlib.file_digest(stream, "sha256").digest())
+            file_hash = hashlib.file_digest(stream, "sha256").digest()
+        file_hashes[path] = file_hash
+        digest.update(file_hash)
+
     directory.mkdir(parents=True, exist_ok=True)
     bundle = directory / f"isaaclab_usd_{digest.hexdigest()}"
+    wrote_files = False
+    if bundle.exists() and not bundle.is_dir():
+        bundle.unlink(missing_ok=True)
     if not bundle.exists():
         with tempfile.TemporaryDirectory(dir=directory) as temp_dir:
             staged = Path(temp_dir) / "layers"
             for path in ordered:
-                copy = staged / path.relative_to(view)
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, copy)
+                target = staged / path.relative_to(view)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if copy_files:
+                    shutil.copyfile(path, target)
+                else:
+                    _link_or_copy(path, target)
             try:
                 staged.rename(bundle)
+                wrote_files = True
             except OSError:
                 if not bundle.is_dir():
                     raise
+    if not wrote_files:
+        for path in ordered:
+            target = bundle / path.relative_to(view)
+            valid = False
+            if target.is_file():
+                try:
+                    with target.open("rb") as stream:
+                        valid = hashlib.file_digest(stream, "sha256").digest() == file_hashes[path]
+                except OSError:
+                    valid = False
+            if not valid:
+                _atomic_materialize(path, target, copy_file=copy_files)
+                wrote_files = True
+    return bundle, sources, wrote_files
+
+
+def _save_download(root: Path, view: Path, directory: Path, files: Sequence[Path]) -> str:
+    """Copy a localized asset or rewritten USD tree from ``view`` into caller-owned ``directory``."""
+    source = _get_asset_source(str(root))
+    if root.suffix.lower() not in _USD_EXTENSIONS and root.suffix.lower() != ".usdz":
+        target = _mirror_target(source, directory)
+        _atomic_materialize(root, target, copy_file=True)
+        with _LEASE_SOURCES_LOCK:
+            _SAVED_SOURCES[os.path.abspath(target)] = (source, str(directory))
+        return str(target)
+
+    bundle, sources, _ = _publish_bundle(root, view, directory, files, copy_files=True)
     with _LEASE_SOURCES_LOCK:
         for path, item_source in sources.items():
             if item_source:
@@ -680,13 +908,16 @@ def _save_download(root: Path, view: Path, directory: Path, files: Sequence[Path
     return str(bundle / root.relative_to(view))
 
 
-def _atomic_copy(source: Path, target: Path) -> None:
-    """Copy ``source`` to ``target`` via a sibling temporary file."""
+def _atomic_materialize(source: Path, target: Path, *, copy_file: bool) -> None:
+    """Expose ``source`` at ``target`` via a sibling temporary file and atomic rename."""
     target.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(f"{target}.lock"):
         temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.partial")
         try:
-            shutil.copyfile(source, temp)
+            if copy_file:
+                shutil.copyfile(source, temp)
+            else:
+                _link_or_copy(source, temp)
             os.replace(temp, target)
         finally:
             temp.unlink(missing_ok=True)
@@ -774,63 +1005,153 @@ def _recover_views(views: Path) -> None:
             shutil.rmtree(old, ignore_errors=True)
 
 
-class _CacheReads(ovstorage.LayerBase):
-    """Force ``ByteCache.materialize`` to fail on cache misses without spooling temporary files."""
+def _process_lease() -> _AssetLease:
+    """Return the active process's shared asset view lease for the current cache root."""
+    views = _views_directory().resolve()
+    key = (os.getpid(), views)
+    with _PROCESS_LEASES_LOCK:
+        lease = _PROCESS_LEASES.get(key)
+        if lease is None:
+            lease = _AssetLease(views)
+            _PROCESS_LEASES[key] = lease
+            atexit.register(lease.close)
+        return lease
 
-    async def materialize(self, address: str, **kwargs: Any) -> ovstorage.LocalDelegate:
-        raise ovstorage.UnsupportedError("cache miss")
+
+class _CacheInvalidator(ovstorage.LayerBase):
+    """Absorb local cache-invalidation deletes so origin servers are never mutated."""
+
+    async def delete(self, address: str, **kwargs: Any) -> None:
+        return None
 
 
 class _AssetLease(contextlib.ExitStack):
     """Process-locked filesystem view holding localized assets and ``ByteCache`` leases."""
 
-    def __init__(self) -> None:
+    def __init__(self, views: Path | None = None) -> None:
         super().__init__()
         self._pid = os.getpid()
+        self._lock = threading.RLock()
         self.active = False
         self._sources: list[str] = []
-        self.directory = _views_directory() / uuid.uuid4().hex
+        self._delegates: list[ovstorage.LocalDelegate] = []
+        self._resolved_roots: dict[tuple[str, Any], tuple[str, tuple[Path, ...], frozenset[str]]] = {}
+        self.directory = (views if views is not None else _views_directory()) / uuid.uuid4().hex
+        self.callback(self._close_delegates)
+
+    def ensure_active(self) -> None:
+        """Lazily create and lock this view directory on first materialization."""
+        with self._lock:
+            if not self.active:
+                views = self.directory.parent
+                with FileLock(str(views / "sessions.lock")):
+                    _recover_views(views)
+                    self.directory.mkdir(mode=0o700)
+                    owner = (self.directory / "owner").open("a+b")
+                    if not _try_lock_owner(owner):
+                        owner.close()
+                        shutil.rmtree(self.directory, ignore_errors=True)
+                        raise OSError(f"Unable to lock asset view '{self.directory}'")
+                self.callback(self._remove_view, owner)
+                self.callback(self._forget_sources)
+                self.active = True
 
     def prepare(self, path: Path) -> None:
-        """Lazily create and lock this view directory when a localized file is materialized."""
-        if not self.active:
-            views = self.directory.parent
-            with FileLock(str(views / "sessions.lock")):
-                _recover_views(views)
-                self.directory.mkdir(mode=0o700)
-                owner = (self.directory / "owner").open("a+b")
-                if not _try_lock_owner(owner):
-                    owner.close()
-                    shutil.rmtree(self.directory, ignore_errors=True)
-                    raise OSError(f"Unable to lock asset view '{self.directory}'")
-            self.callback(self._remove_view, owner)
-            self.callback(self._forget_sources)
-            self.active = True
+        """Ensure the view directory is active and create ``path``'s parent directory."""
+        self.ensure_active()
         path.parent.mkdir(parents=True, exist_ok=True)
 
-    def publish_remote(self, payload: bytes | ovstorage.LocalDelegate, path: Path, source: str) -> None:
+    def publish_remote(self, payload: bytes | Path | ovstorage.LocalDelegate, path: Path, source: str) -> None:
         """Expose a cached remote asset or raw payload at ``path`` for the lease lifetime."""
-        if isinstance(payload, ovstorage.LocalDelegate):
-            self.callback(_close_delegate, payload)
-            self.prepare(path)
-            _link_or_copy(Path(payload.path), path)
-        else:
-            self.prepare(path)
-            path.write_bytes(payload)
-        self.record(path, source)
+        with self._lock:
+            if isinstance(payload, ovstorage.LocalDelegate):
+                self._delegates.append(payload)
+                self.prepare(path)
+                _link_or_copy(Path(payload.path), path)
+            elif isinstance(payload, Path):
+                self.prepare(path)
+                _link_or_copy(payload, path)
+            else:
+                self.prepare(path)
+                path.write_bytes(payload)
+            self.record(path, source)
+
+    def lookup_bundle(self, root: str, context: Any) -> str | None:
+        """Return an already-localized USD root path when all bundle files remain intact."""
+        with self._lock:
+            entry = self._resolved_roots.get((root, context))
+            if entry is None:
+                return None
+            published, bundle_files, _ = entry
+            if all(path.is_file() for path in bundle_files):
+                return published
+            self._resolved_roots.pop((root, context), None)
+            return None
+
+    def invalidate_source(self, url: str) -> None:
+        """Drop cached USD root lookups whose dependency closure includes ``url``."""
+        with self._lock:
+            stale = [
+                key for key, (_, _, remote_urls) in self._resolved_roots.items() if key[0] == url or url in remote_urls
+            ]
+            for key in stale:
+                self._resolved_roots.pop(key, None)
+
+    def publish_bundle(
+        self,
+        root: Path,
+        stage_lease: _AssetLease,
+        files: Sequence[Path],
+        *,
+        cache_key: tuple[str, Any] | None = None,
+        remote_urls: frozenset[str] = frozenset(),
+    ) -> str:
+        """Publish a staged USD bundle into this view and adopt its active ``ByteCache`` leases."""
+        with self._lock:
+            self.ensure_active()
+            bundle, sources, wrote_files = _publish_bundle(
+                root, stage_lease.directory, self.directory, files, copy_files=False
+            )
+            if wrote_files:
+                self._delegates.extend(stage_lease.take_delegates())
+            bundle_files = tuple(bundle / path.relative_to(stage_lease.directory) for path in files)
+            for path, item_source in sources.items():
+                if item_source:
+                    self.record(bundle / path.relative_to(stage_lease.directory), item_source)
+            published = str(bundle / root.relative_to(stage_lease.directory))
+            if cache_key is not None:
+                self._resolved_roots[cache_key] = (published, bundle_files, remote_urls)
+            return published
+
+    def take_delegates(self) -> list[ovstorage.LocalDelegate]:
+        """Transfer ownership of held ``LocalDelegate`` leases out of this staging view."""
+        with self._lock:
+            delegates = self._delegates
+            self._delegates = []
+            return delegates
 
     def record(self, path: Path, source: str) -> None:
         """Associate ``path`` in this view with its original ``source``."""
         key = os.path.abspath(path)
         with _LEASE_SOURCES_LOCK:
             _LEASED_SOURCES[key] = source
-        self._sources.append(key)
+        with self._lock:
+            self._sources.append(key)
 
     def __exit__(self, *exc_details: Any) -> bool:
         """Release leases and remove this view only from the process that created it."""
         if os.getpid() != self._pid:
             return False
-        return super().__exit__(*exc_details)
+        with _PROCESS_LEASES_LOCK:
+            key = (self._pid, self.directory.parent.resolve())
+            if _PROCESS_LEASES.get(key) is self:
+                _PROCESS_LEASES.pop(key, None)
+        with self._lock:
+            return super().__exit__(*exc_details)
+
+    def _close_delegates(self) -> None:
+        while self._delegates:
+            _close_delegate(self._delegates.pop())
 
     def _remove_view(self, owner: BinaryIO) -> None:
         with FileLock(str(self.directory.parent / "sessions.lock")):
