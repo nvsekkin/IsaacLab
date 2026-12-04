@@ -391,7 +391,7 @@ def http_assets(tmp_path):
 
 
 def test_http_assets_are_retrieved(asset_cache, http_assets):
-    """Test USD assets are cleaned up at exit while non-USD checkpoints and sibling outputs persist."""
+    """Test USD views clean up at exit while non-USD downloads and sibling outputs persist."""
     from pxr import Usd
 
     served, root = http_assets
@@ -406,12 +406,10 @@ def test_http_assets_are_retrieved(asset_cache, http_assets):
     assert stage.GetPrimAtPath("/Robot").IsValid()
     assert stage.GetPrimAtPath("/Base").IsValid()
     assert assets_utils.read_file(f"{root}/logs/exp/model.pt").read() == b"network weights"
-    # a missing asset is reported as absent rather than as a download failure
     assert assets_utils.check_file_path(f"{root}/missing.usda") == 0
     with pytest.raises(FileNotFoundError):
         assets_utils.retrieve_file_path(f"{root}/missing.usda")
 
-    # Verify in a subprocess that USD views clean up at exit while non-USD checkpoint outputs survive.
     env = {
         **os.environ,
         "XDG_CACHE_HOME": str(asset_cache / "sub_xdg"),
@@ -467,8 +465,7 @@ def test_saved_usd_revisions_and_forced_refresh_preserve_isolation_and_release_b
         leaf_stage1 = Usd.Stage.CreateInMemory(Usd.Stage.LoadNone)
         leaf_stage1.DefinePrim("/Leaf").GetPayloads().AddPayload(leaf_first)
 
-        # Mutate payload in place while keeping the HTTP ETag unchanged; force_download must fetch Sphere
-        # into distinct revision directories without clobbering unloaded Cube payloads.
+        # Forced refresh fetches updated content despite unchanged ETag without overwriting unloaded payloads.
         (served / "payload.usda").write_text(
             '#usda 1.0\n(defaultPrim = "Root")\ndef Xform "Root" {\n def Sphere "Geom" {}\n}\n'
         )
@@ -483,7 +480,7 @@ def test_saved_usd_revisions_and_forced_refresh_preserve_isolation_and_release_b
         assert leaf_stage1.GetPrimAtPath("/Leaf/Geom").GetTypeName() == "Cube"
         assert stage2.GetPrimAtPath("/Root/Geom").GetTypeName() == "Sphere"
 
-        # Uncacheable multi-MiB download must not stay retained in Python heap memory for the process lease lifetime.
+        # Uncached multi-MiB payloads are not retained on the active lease.
         fixed_etag[0] = None
         blob = b"z" * (4 * 1024 * 1024)
         (served / "uncached.usda").write_bytes(b"#usda 1.0\n# " + blob + b'\ndef Xform "Big" {}\n')
@@ -529,18 +526,18 @@ def test_read_file_revalidates_and_serves_offline_from_byte_cache(asset_cache, t
         assert assets_utils.read_file(url).read() == b"cached bytes"
         requests_log.clear()
 
-        # Unchanged server content: revalidated via HEAD without re-downloading payload via GET.
+        # Unchanged ETag revalidates via HEAD without GET.
         assert assets_utils.read_file(url).read() == b"cached bytes"
         assert [method for method, _ in requests_log] == ["HEAD"]
 
-        # Changed server content (new ETag): refetched automatically.
+        # Updated ETag triggers GET.
         payload_file.write_bytes(b"fresh bytes")
         assert assets_utils.read_file(url).read() == b"fresh bytes"
     finally:
         server.shutdown()
         server.server_close()
 
-    # Unreachable server: falls back to the cached copy.
+    # Offline fallback serves cached bytes.
     assert assets_utils.check_file_path(url) == 2
     assert assets_utils.read_file(url).read() == b"fresh bytes"
 

@@ -146,16 +146,16 @@ _OVSTORAGE_LOCK = threading.Lock()
 """Guards the lazily built OVStorage stacks."""
 
 _OVSTORAGE_STACKS: dict[tuple[str, str | None], ovstorage.LayerBase] = {}
-"""Built OVStorage stack per ``(origin, cache_dir)``, since each OVStorage connection serves one origin."""
+"""Built OVStorage stack per ``(origin, cache_dir)``."""
 
 _LEASE_SOURCES_LOCK = threading.Lock()
 """Guards source lookup tables for leased and saved asset copies."""
 
 _LEASED_SOURCES: dict[str, str] = {}
-"""Original source URI or local path of each currently leased asset copy."""
+"""Original source URI or local path of each active leased asset copy."""
 
 _SAVED_SOURCES: dict[str, tuple[str, str]] = {}
-"""Original source and ``download_dir`` of each persistent caller-saved copy."""
+"""Original source and ``download_dir`` of each caller-saved asset copy."""
 
 
 @functools.cache
@@ -391,19 +391,14 @@ def retrieve_file_path(path: str, download_dir: str | None = None, force_downloa
     """Retrieves the path to a file on the Nucleus Server or locally.
 
     USD layers are localized in the bound resolver context without modifying authored files or
-    cached blobs. With an explicit ``download_dir``, the caller owns a persistent saved copy;
-    otherwise localized USD assets remain available until process exit and non-USD downloads
-    persist under the system temporary directory.
-    Unresolved references retain their anchors; USD decides which the selected composition requires.
-    MDL modules, UDIM textures, and USDZ contents keep their native loader's dependency handling.
-    Localization does not validate composition or rendering readiness.
+    cached blobs. Unresolved references retain their anchors; MDL modules, UDIM textures, and
+    USDZ archives keep their native loader's dependency handling.
 
     Args:
         path: The path to the file.
-        download_dir: Optional directory for a persistent caller-owned copy. Defaults to None,
-            which keeps localized USD assets in the shared cache until process exit, saves non-USD
-            downloads under the system temporary directory, or reuses the saved directory when
-            refreshing a previously saved copy.
+        download_dir: Directory for a caller-owned copy. Defaults to None, which keeps localized
+            USD views until process exit, stores non-USD downloads under the system temporary
+            directory, or reuses the saved directory when refreshing a saved copy.
         force_download: Whether to force download the file from the Nucleus Server. Defaults to False.
 
     Returns:

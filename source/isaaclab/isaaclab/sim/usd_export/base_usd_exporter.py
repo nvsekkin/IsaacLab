@@ -477,8 +477,7 @@ class BaseUsdExporter(ABC):
         return result
 
     def _make_asset_paths_portable(self, layer: Sdf.Layer, export_path: str):
-        """Reference the source of cached remote assets, and keep files the run wrote to the temporary directory."""
-        # Leased or cached asset copies exist only for this session/machine; reference their source instead.
+        """Reference the source of localized assets, and keep files the run wrote to the temporary directory."""
         UsdUtils.ModifyAssetPaths(layer, lambda asset: _get_asset_source(asset) or asset)
         UsdUtils.ModifyAssetPaths(layer, functools.partial(self._copy_temporary_file, export_path=export_path))
         remote = sorted({asset for asset in layer.GetCompositionAssetDependencies() if "://" in asset})
