@@ -161,9 +161,11 @@ def create_new_stage(set_current: bool = True) -> Usd.Stage:
                        sessionLayer=Sdf.Find('anon:0x7fba6c01c5c0:World7-session.usda'),
                        pathResolverContext=<invalid repr>)
     """
-    from pxr import Usd, UsdGeom, UsdPhysics, UsdUtils  # noqa: PLC0415
+    from pxr import Ar, Usd, UsdGeom, UsdPhysics, UsdUtils  # noqa: PLC0415
 
-    stage: Usd.Stage = Usd.Stage.CreateInMemory()
+    # In-memory stages do not automatically capture the host's bound resolver context.
+    context = Ar.GetResolver().GetCurrentContext()
+    stage = Usd.Stage.CreateInMemory() if context.IsEmpty() else Usd.Stage.CreateInMemory("World.usda", context)
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     UsdPhysics.SetStageKilogramsPerUnit(stage, 1.0)
@@ -190,12 +192,13 @@ def open_stage(usd_path: str) -> Usd.Stage:
         ValueError: When input path is not a supported file type by USD.
         RuntimeError: When failed to open the stage.
     """
-    from pxr import Usd  # noqa: PLC0415
+    from pxr import Ar, Usd  # noqa: PLC0415
 
     if not Usd.Stage.IsSupportedFile(usd_path):
         raise ValueError(f"The USD file at path '{usd_path}' is not supported.")
 
-    stage = Usd.Stage.Open(usd_path)
+    context = Ar.GetResolver().GetCurrentContext()
+    stage = Usd.Stage.Open(usd_path) if context.IsEmpty() else Usd.Stage.Open(usd_path, context)
     if stage is None:
         raise RuntimeError(f"Failed to open USD stage at path '{usd_path}'.")
     # Set as current stage so get_current_stage() can find it

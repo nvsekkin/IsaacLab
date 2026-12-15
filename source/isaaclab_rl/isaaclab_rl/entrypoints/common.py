@@ -33,7 +33,7 @@ from isaaclab.envs import DirectMARLEnvCfg, DirectRLEnvCfg, ManagerBasedRLEnvCfg
 from isaaclab.envs.utils.video_recorder import check_video_extra_installed
 from isaaclab.envs.utils.video_recorder_cfg import VideoRecorderCfg, parse_video_source
 from isaaclab.renderers.renderer_cfg import RendererCfg
-from isaaclab.utils.assets import retrieve_file_path
+from isaaclab.utils.assets import retrieve_file_path, unmirror_file_path
 from isaaclab.utils.dict import print_dict
 from isaaclab.utils.images import make_camera_output_grid, normalize_camera_output_for_display
 from isaaclab.utils.io import dump_yaml
@@ -658,6 +658,14 @@ def resolve_play_checkpoint(
             f"No checkpoint available for framework {framework!r} and task {task!r}; pass --checkpoint"
         )
     return path
+
+
+def checkpoint_log_dir(checkpoint_path: str, log_root: str, *, nested: bool = False) -> str:
+    """Keep outputs in the run directory, or the experiment log root for a borrowed checkpoint."""
+    if unmirror_file_path(checkpoint_path, leased_only=True):
+        return os.path.abspath(log_root)
+    parent = os.path.dirname(checkpoint_path)
+    return os.path.dirname(parent) if nested else parent
 
 
 def write_run_manifest(

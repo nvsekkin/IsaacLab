@@ -378,10 +378,7 @@ def _load_usd_mesh(usd_path: str) -> Mesh | None:
     try:
         from pxr import Usd, UsdGeom  # noqa: PLC0415
 
-        from isaaclab.utils.assets import retrieve_file_path  # noqa: PLC0415
-
-        local_path = retrieve_file_path(usd_path)
-        stage = Usd.Stage.Open(local_path)
+        stage = Usd.Stage.Open(usd_path)
         if stage is None:
             logger.warning("[NewtonVisualizationMarkers] Failed to open USD stage: %s", usd_path)
             return None

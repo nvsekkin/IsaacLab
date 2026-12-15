@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -231,6 +232,16 @@ def test_common_train_args_register_frontend_with_torch_default() -> None:
 def test_normalize_task_name_removes_namespace(task: str, expected: str) -> None:
     """Checkpoint lookup removes only the optional namespace."""
     assert normalize_task_name(task) == expected
+
+
+def test_checkpoint_log_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route outputs away from temporary checkpoints without changing local run layouts."""
+    log_root = tmp_path / "logs"
+    run_dir = log_root / "run"
+    assert rl_common.checkpoint_log_dir(str(run_dir / "model.pt"), str(log_root)) == str(run_dir)
+    assert rl_common.checkpoint_log_dir(str(run_dir / "nn" / "model.pt"), str(log_root), nested=True) == str(run_dir)
+    monkeypatch.setattr(rl_common, "unmirror_file_path", lambda path, *, leased_only: "https://example.com/model.pt")
+    assert rl_common.checkpoint_log_dir("borrowed/model.pt", "logs", nested=True) == os.path.abspath("logs")
 
 
 def test_create_isaaclab_env_uses_registered_torch_env_by_default(monkeypatch: pytest.MonkeyPatch) -> None:

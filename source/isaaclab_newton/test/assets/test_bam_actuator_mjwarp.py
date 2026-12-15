@@ -65,8 +65,8 @@ def _make_sim_cfg(
 
 @pytest.fixture(scope="module")
 def pendulum_usd() -> str:
-    """Local path of the fixed-base BAM pendulum fixture."""
-    return retrieve_file_path(f"{BAM_DATA_DIR}/bam_pendulum.usda")
+    """USD identifier of the fixed-base BAM pendulum fixture."""
+    return f"{BAM_DATA_DIR}/bam_pendulum.usda"
 
 
 @pytest.fixture

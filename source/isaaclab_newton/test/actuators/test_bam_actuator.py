@@ -58,8 +58,8 @@ def goldens() -> dict[str, np.ndarray]:
 
 @pytest.fixture(scope="module")
 def servo_usd() -> str:
-    """Local path of the two-servo articulation fixture."""
-    return retrieve_file_path(f"{BAM_DATA_DIR}/bam_two_servo.usda")
+    """USD identifier of the two-servo articulation fixture."""
+    return f"{BAM_DATA_DIR}/bam_two_servo.usda"
 
 
 def make_cfg(goldens: dict[str, np.ndarray], **overrides) -> BamActuatorCfg:

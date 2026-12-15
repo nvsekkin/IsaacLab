@@ -368,16 +368,16 @@ def get_robot_cfg(*, base_position: tuple[float, float, float] = (-0.68, 0.0, 0.
     )
 
 
-def prepared_contact_path(source: Path) -> Path:
+def prepared_contact_path(source: str) -> Path:
     """Cache compact rigid contacts without changing the visual or MPM shell."""
     import newton
 
     from pxr import Usd, UsdGeom, UsdPhysics, Vt
 
-    source = source.expanduser().resolve(strict=True)
-    original = Usd.Stage.Open(str(source))
+    original = Usd.Stage.Open(source)
     if original is None:
         raise ValueError(f"Cannot open teapot source: {source}")
+    source = original.GetRootLayer().identifier
     root = original.GetDefaultPrim()
     if not root or not root.HasAPI(UsdPhysics.RigidBodyAPI) or not root.HasAPI(UsdPhysics.MassAPI):
         raise ValueError("Teapot source requires rigid-body and mass APIs on its default prim")
@@ -394,7 +394,7 @@ def prepared_contact_path(source: Path) -> Path:
     }
     # The composed stage includes referenced geometry; tool/settings changes also invalidate the cache.
     digest = hashlib.sha256(original.Flatten().ExportToString().encode())
-    digest.update(str(source).encode())
+    digest.update(source.encode())
     digest.update(json.dumps(options, sort_keys=True).encode())
     digest.update(f"{version('newton')}:{version('coacd')}:{newton.Mesh.MAX_HULL_VERTICES}".encode())
     directory = Path.home() / ".cache/isaaclab/rizon-sharpa-teapot/teapot-prepared-v5"
@@ -471,7 +471,7 @@ def prepared_contact_path(source: Path) -> Path:
             with tempfile.TemporaryDirectory(dir=directory) as temporary:
                 prepared = Path(temporary) / "contacts.usda"
                 stage = Usd.Stage.CreateNew(str(prepared))
-                stage.GetRootLayer().subLayerPaths = [str(source)]
+                stage.GetRootLayer().subLayerPaths = [source]
                 stage.SetDefaultPrim(stage.GetPrimAtPath(root.GetPath()))
                 UsdGeom.SetStageUpAxis(stage, UsdGeom.GetStageUpAxis(original))
                 UsdGeom.SetStageMetersPerUnit(stage, units)

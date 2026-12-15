@@ -64,6 +64,26 @@ Array operations
 Asset operations
 ~~~~~~~~~~~~~~~~
 
+Pass USD identifiers directly to OpenUSD. For remote stages the host registers the
+`OVStorage USD resolver <https://github.com/NVIDIA-Omniverse/ovstorage/tree/main/ovstorage-usd-resolver>`__
+before the first resolver use and binds its runtime on each thread doing USD work.
+With a plugin built for the host's USD runtime and an OVStorage configuration for the asset origins:
+
+.. code-block:: python
+
+    import ovstorage
+    import ovstorage_usd_resolver
+
+    with ovstorage_usd_resolver.Runtime("ovstorage.toml", plugin_directory=ovstorage.bundled_plugins_dir()) as runtime:
+        with runtime.bind():
+            from isaaclab.sim.utils import create_new_stage, add_usd_reference
+
+            stage = create_new_stage()
+            add_usd_reference("/World/Robot", robot_url, stage=stage)
+
+For file readers such as NumPy, use :func:`~isaaclab.utils.assets.retrieve_file_path` for a named
+file or :func:`~isaaclab.utils.assets.lease_file_path` for a scoped read. Neither collects USD dependencies.
+
 .. automodule:: isaaclab.utils.assets
    :members:
    :show-inheritance:

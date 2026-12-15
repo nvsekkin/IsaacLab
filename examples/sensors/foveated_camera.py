@@ -65,7 +65,7 @@ from isaaclab.envs import ManagerBasedEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass, instantiate
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.utils.math import (
     convert_camera_frame_orientation_convention,
     create_rotation_matrix_from_view,
@@ -250,7 +250,7 @@ def _add_clutter(scene_cfg: InteractiveSceneCfg) -> dict[str, tuple[float, float
 
     centres = {}
     for name, (usd, azimuth, distance) in OBJECTS.items():
-        stage = Usd.Stage.Open(retrieve_file_path(usd))
+        stage = Usd.Stage.Open(usd)
         cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
         bounds = cache.ComputeWorldBound(stage.GetDefaultPrim()).ComputeAlignedRange()
         yaw = math.radians(azimuth + 180.0)
