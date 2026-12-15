@@ -11,13 +11,12 @@ import http.server
 import importlib
 import json
 import logging
+import multiprocessing
 import os
-import signal
 import socket
 import subprocess
 import sys
 import threading
-import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -225,9 +224,9 @@ class _AssetServer:
 def isolated_cache(tmp_path, monkeypatch):
     """Isolate the asset cache: an empty cache directory, and no files retrieved by other tests."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    monkeypatch.setattr(assets_utils, "_ASSET_SOURCES", {})
+    monkeypatch.setattr(asset_cache.session(), "sources", {})
     yield asset_cache.cache_directory()
-    asset_cache._close_process_lease()
+    asset_cache.session().close()
 
 
 @pytest.fixture
@@ -493,6 +492,7 @@ def test_retrievals_are_checked_against_the_server(isolated_cache, asset_server,
         assert Path(lease.path).read_text() == '<robot name="changed"/>'
     assert assets_utils.read_file(url).read() == b'<robot name="changed"/>'
     assert asset_server.downloads("robot.urdf") == (2 if validator == "strong" else 4)
+    asset_cache.session().lease.close()
     assert list(spool.iterdir()) == []
 
 
@@ -607,10 +607,11 @@ def test_lent_files_live_until_their_lease_closes(isolated_cache, asset_server):
 
 
 def test_open_leases_keep_their_files_in_the_cache(isolated_cache, asset_server, monkeypatch):
-    """Leases hold the cached copies of their files, not only links to them: until a lease closes, the cache keeps its
-    files whatever else it stores, and other lookups read them without downloading them again."""
+    """Independent reads still hit the cache under pressure for every revision held by an open lease."""
     monkeypatch.setattr(asset_cache, "_MAX_CACHE_BYTES", 3000)
-    (asset_server.directory / "policy.pt").write_bytes(b"weights")
+    policy = asset_server.directory / "policy.pt"
+    policy.write_bytes(b"weights")
+    url = f"{asset_server.url}/policy.pt"
     (asset_server.directory / "robot.usda").write_text("#usda 1.0\n(subLayers = [@./base.usda@])\n")
     (asset_server.directory / "base.usda").write_text("#usda 1.0\n")
     fillers = []
@@ -625,25 +626,31 @@ def test_open_leases_keep_their_files_in_the_cache(isolated_cache, asset_server,
             (asset_server.directory / fillers[-1]).write_bytes(bytes([len(fillers)]) * 1000)
             read(fillers[-1])
 
-    assets_utils.retrieve_file_path(f"{asset_server.url}/policy.pt")
+    assets_utils.retrieve_file_path(url)
     # borrowing the cached copy again releases the duplicate delegate, not the one holding the copy
-    assets_utils.retrieve_file_path(f"{asset_server.url}/policy.pt", force_download=True)
+    assets_utils.retrieve_file_path(url, force_download=True)
     lease = assets_utils.lease_file_path(f"{asset_server.url}/robot.usda")
     fill_cache()
     for name in ("policy.pt", "robot.usda", "base.usda"):
         read(name)
     assert [asset_server.downloads(name) for name in ("policy.pt", "robot.usda", "base.usda")] == [1, 1, 1]
 
+    policy.write_bytes(b"updated")
+    assets_utils.retrieve_file_path(url, force_download=True)
     lease.close()
     fill_cache()
     read("base.usda")
-    read("policy.pt")
-    assert asset_server.downloads("base.usda") == 2 and asset_server.downloads("policy.pt") == 1
+    assert asset_server.downloads("base.usda") == 2
+    # Switching the server back makes the old revision independently queryable again.
+    assert assets_utils.read_file(url).read() == b"updated"
+    policy.write_bytes(b"weights")
+    assert assets_utils.read_file(url).read() == b"weights"
+    assert asset_server.downloads("policy.pt") == 2
 
-    asset_cache._close_process_lease()
+    asset_cache.session().lease.close()
     fill_cache()
     read("policy.pt")
-    assert asset_server.downloads("policy.pt") == 2
+    assert asset_server.downloads("policy.pt") == 3
 
 
 def test_presenting_a_file_never_writes_over_a_cached_copy(isolated_cache, asset_server):
@@ -655,31 +662,30 @@ def test_presenting_a_file_never_writes_over_a_cached_copy(isolated_cache, asset
     connection = ("http", {"prefix": f"{asset_server.url}/", "root_url": f"{asset_server.url}/"})
 
     with asset_cache.AssetLease() as lease:
-        cached = lease.present(asset_cache.fetch(url, connection), "robot.urdf", url)
-        download = asset_cache.fetch(f"{asset_server.url}/other.urdf", connection)
+        cached = lease.present(asset_cache.session().fetch(url, connection), "robot.urdf", url)
+        download = asset_cache.session().fetch(f"{asset_server.url}/other.urdf", connection)
+        temporary = Path(download)
         other = lease.present(download, "robot.urdf", f"{url}?revision=2")
         assert other != cached and Path(other).read_text() == '<robot name="other"/>'
         assert Path(cached).read_text() == "<robot/>"
-        # the download the cache does not keep is removed once presented
-        assert not Path(download.path).exists()
+        assert not download.closed
+    assert download.closed and not temporary.exists()
 
 
-def test_a_file_that_cannot_be_presented_is_released(isolated_cache, asset_server, tmp_path, monkeypatch):
-    """A download the lease fails to present does not stay behind."""
-    spool = tmp_path / "spool"
-    spool.mkdir()
-    monkeypatch.setenv("TMPDIR", str(spool))
+def test_a_file_that_cannot_be_presented_is_released(isolated_cache, asset_server):
+    """A failed presentation releases its delegate immediately, even while the lease stays open."""
     (asset_server.directory / "robot.urdf").write_text("<robot/>")
     asset_server.validators["/robot.urdf"] = "weak"
     url = f"{asset_server.url}/robot.urdf"
     connection = ("http", {"prefix": f"{asset_server.url}/", "root_url": f"{asset_server.url}/"})
 
     with asset_cache.AssetLease() as lease:
-        lease.present(asset_cache.fetch(url, connection), "robot.urdf", url)
-        # the presented file takes the place of the directory the second file needs
+        (lease.directory / "robot.urdf").touch()
+        delegate = asset_cache.session().fetch(url, connection)
+        temporary = Path(delegate)
         with pytest.raises(OSError):
-            lease.present(asset_cache.fetch(url, connection), "robot.urdf/inner.urdf", f"{url}?inner")
-        assert list(spool.iterdir()) == []
+            lease.present(delegate, "robot.urdf/inner.urdf", url)
+        assert delegate.closed and not temporary.exists()
 
 
 def test_download_dir_copies_are_independent_and_kept_while_current(isolated_cache, asset_server, tmp_path, caplog):
@@ -790,63 +796,59 @@ def test_a_process_forked_after_first_use_neither_accesses_nor_releases_assets(i
     during the fork, and leaves the parent's files."""
     (asset_server.directory / "robot.urdf").write_text("<robot/>")
     lent = assets_utils.retrieve_file_path(f"{asset_server.url}/robot.urdf")
+    parent = asset_cache.session().lease
     held, release = threading.Event(), threading.Event()
 
     def hold_the_cache_lock():
-        with asset_cache._LOCK:
+        with asset_cache.session().lock:
             held.set()
             release.wait()
 
-    threading.Thread(target=hold_the_cache_lock, daemon=True).start()
-    held.wait()
-    read, write = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        try:
+    def child():
+        parent.close()
+        with pytest.raises(RuntimeError, match="fork"):
             assets_utils.retrieve_file_path(f"{asset_server.url}/robot.urdf")
-            outcome = b"retrieved"
-        except RuntimeError:
-            outcome = b"refused"
-        asset_cache._close_process_lease()
-        os.write(write, outcome)
-        os._exit(0)
-    release.set()
-    os.close(write)
-    deadline = time.monotonic() + 30
-    while os.waitpid(pid, os.WNOHANG) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("the forked process hung")
-        time.sleep(0.05)
-    with os.fdopen(read, "rb") as child:
-        assert child.read() == b"refused"
+
+    threading.Thread(target=hold_the_cache_lock, daemon=True).start()
+    worker = multiprocessing.get_context("fork").Process(target=child)
+    try:
+        assert held.wait(timeout=10)
+        worker.start()
+    finally:
+        release.set()
+    worker.join(timeout=30)
+    if worker.is_alive():
+        worker.kill()
+        worker.join()
+        pytest.fail("the forked process hung")
+    assert worker.exitcode == 0
     assert Path(lent).read_text() == "<robot/>"
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
 def test_a_process_forked_before_first_use_lends_files_of_its_own(isolated_cache, asset_server):
-    """A child forked before remote assets were accessed keeps the files it retrieves when the parent cleans up."""
+    """An early worker keeps its files through parent cleanup and releases them at normal worker exit."""
     (asset_server.directory / "robot.urdf").write_text("<robot/>")
     script = (
-        "import os, sys\n"
+        "import multiprocessing, sys\n"
         "from pathlib import Path\n"
         "import isaaclab.utils.assets as assets_utils\n"
         "from isaaclab.utils import asset_cache\n"
-        "asset_cache.process_lease().directory\n"
-        "path_read, path_write = os.pipe()\n"
-        "go_read, go_write = os.pipe()\n"
-        "pid = os.fork()\n"
-        "if pid == 0:\n"
+        "asset_cache.session().lease.directory\n"
+        "parent, child = multiprocessing.Pipe()\n"
+        "def borrow():\n"
         "    path = assets_utils.retrieve_file_path(sys.argv[1])\n"
-        "    os.write(path_write, path.encode())\n"
-        "    os.read(go_read, 1)\n"
-        "    os._exit(0 if Path(path).read_text() == '<robot/>' else 1)\n"
-        "os.close(path_write)\n"
-        "os.read(path_read, 4096)\n"
-        "asset_cache._close_process_lease()\n"
-        "os.write(go_write, b'.')\n"
-        "print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n"
+        "    child.send(path)\n"
+        "    child.recv()\n"
+        "    assert Path(path).read_text() == '<robot/>'\n"
+        "worker = multiprocessing.get_context('fork').Process(target=borrow)\n"
+        "worker.start()\n"
+        "child.close()\n"
+        "path = parent.recv()\n"
+        "asset_cache.session().lease.close()\n"
+        "parent.send(True)\n"
+        "worker.join()\n"
+        "assert worker.exitcode == 0 and not Path(path).exists()\n"
     )
     result = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", script, f"{asset_server.url}/robot.urdf"],
@@ -855,7 +857,7 @@ def test_a_process_forked_before_first_use_lends_files_of_its_own(isolated_cache
         timeout=60,
         env=os.environ,
     )
-    assert result.stdout.splitlines()[-1] == "0", result.stderr
+    assert result.returncode == 0, result.stderr
 
 
 def test_files_of_a_process_that_exited_without_cleanup_are_removed_by_the_next(isolated_cache, asset_server):

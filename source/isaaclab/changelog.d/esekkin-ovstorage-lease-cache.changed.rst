@@ -1,12 +1,10 @@
-* **Breaking:** Changed :func:`~isaaclab.utils.assets.retrieve_file_path` without a ``download_dir`` to return a file
-  lent from the asset cache until the process exits, instead of a copy in the temporary directory that outlived the
-  process. Do not modify the returned file; copy it, pass a ``download_dir`` to keep independent copies, or use
-  :func:`~isaaclab.utils.assets.lease_file_path` to release the files earlier. Copies that earlier Isaac Lab versions
-  left in the temporary directory are no longer used and can be deleted.
-* **Breaking:** Changed :func:`~isaaclab.utils.assets.check_file_path`, :func:`~isaaclab.utils.assets.retrieve_file_path`
-  and :func:`~isaaclab.utils.assets.read_file` to treat a remote file the reachable server reports missing as missing,
-  instead of serving a cached copy of the deleted file. Cached files are still served while the server cannot be
-  reached.
+* **Breaking:** Changed :func:`~isaaclab.utils.assets.retrieve_file_path` to borrow remote files until process or
+  worker exit. Do not modify borrowed files. Use ``download_dir`` for persistent, writable copies or
+  :func:`~isaaclab.utils.assets.lease_file_path` to release files after the last reader finishes.
+* **Breaking:** Changed fresh lookups to respect remote deletions. Prior borrows stay valid and are reused unless
+  ``force_download=True``. During an outage, the cache can serve the last validated revision.
+* Changed remote asset access in workers forked after OVStorage starts to raise ``RuntimeError`` instead of hanging.
+  Start workers before the first remote access, or use ``spawn`` or a clean ``forkserver``.
 * **Breaking:** Changed remote files that the server reports without a strong ETag to be downloaded again in each
   process and to be unavailable while the server cannot be reached, because the asset cache keeps only files with a
   strong ETag. Pass a ``download_dir`` to keep copies of them.

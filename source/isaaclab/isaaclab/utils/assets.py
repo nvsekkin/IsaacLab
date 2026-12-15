@@ -29,7 +29,7 @@ import re
 import shutil
 import uuid
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlparse
 
@@ -181,96 +181,66 @@ NEWTON_ASSET_DIR: str = os.environ.get(
 SIMREADY_SEARCH_SERVICE_ENDPOINT: str = "https://search.simready.omniverse.nvidia.com/"
 """Default SimReady USD-Search service endpoint."""
 
-_ASSET_SOURCES: dict[str, tuple[str, str]] = {}
-"""Source and download directory of each copy saved in a download directory."""
-
 
 def get_asset_source(path: str, leased_only: bool = False) -> str:
-    """Return the asset a local file retrieved by this process presents.
-
-    :func:`retrieve_file_path` and :func:`lease_file_path` hand out local copies of remote assets and rewritten
-    copies of USD layers. A stage built from them records paths that resolve only on this machine, and lent files only
-    while their lease is open. An export of the stage can use this to name the source asset instead.
+    """Return the original asset path for a borrowed file or a copy saved by this process.
 
     Args:
-        path: Local filesystem path, typically an asset path read from a USD layer.
-        leased_only: Whether to consider only files of open leases, which are removed when their lease closes, and not
-            copies saved in a download directory. Defaults to False.
+        path: Local path, for example a reference in a USD layer.
+        leased_only: Exclude persistent copies saved in a download directory.
 
     Returns:
-        URL or local path of the source asset, or ``""`` when this process did not retrieve the file.
+        The source URL or local path, or ``""`` if the file is unknown.
     """
-    source = asset_cache.leased_source(path)
-    if source or leased_only:
-        return source
-    return _ASSET_SOURCES.get(os.path.abspath(path), ("", ""))[0]
+    source, saved_dir = asset_cache.session().sources.get(os.path.abspath(path), ("", None))
+    return "" if leased_only and saved_dir is not None else source
 
 
 def unmirror_file_path(path: str) -> str:
-    """Maps a locally cached asset copy back to the URL it was downloaded from.
-
-    :func:`retrieve_file_path` hands callers a local copy of a remote asset, so a stage built
-    from one records a path that only resolves on the machine holding the cache. An export of
-    that stage can use this to name the source asset instead.
-
-    Only copies this process located are known, so a locally authored path is never mistaken
-    for a cached copy. A copy saved by an earlier run is still recognised, because retrieval
-    walks the whole dependency tree even when every file is already cached.
-
-    Args:
-        path: Local filesystem path, typically an asset path read from a USD layer.
-
-    Returns:
-        The URL the copy was cached from, or ``""`` when this process did not cache it.
-    """
+    """Return the remote URL of a file retrieved by this process, or ``""`` for local and unknown paths."""
     source = get_asset_source(path)
     return source if _is_remote_path(source) else ""
 
 
 def check_file_path(path: str) -> Literal[0, 1, 2]:
-    """Checks if a file exists on the Nucleus Server or locally.
+    """Check availability without downloading the file.
 
-    A remote file the server reports missing does not exist, even when an earlier version of it is cached or was lent
-    earlier in the process; a lent file stays valid until the process exits. While the server cannot be reached, a
-    remote file exists when the asset cache holds the last version it proved. The check never downloads the file.
+    A missing remote file stays missing even if an earlier borrow is still open. During an outage, the cache
+    can serve the last validated revision.
 
     Args:
-        path: The path to the file.
+        path: Local path or remote URL.
 
     Returns:
-        The status of the file. Possible values are listed below.
-
-        * :obj:`0` if the file does not exist
-        * :obj:`1` if the file exists locally
-        * :obj:`2` if the file exists on the Nucleus Server
+        ``0`` if unavailable, ``1`` for a local file, or ``2`` for a remote asset.
     """
     if os.path.isfile(path):
         return 1
     if not _is_remote_path(path):
         return 0
     url = path.replace(os.sep, "/")
+    cache = asset_cache.session()
+    connection = _connection(url)
     try:
-        asset_cache.stat(url, _connection(url))
+        cache.stat(url, connection)
     except ovstorage.NotFoundError:
         return 0
     except ovstorage.Error:
-        return 2 if asset_cache.is_cached(url, _connection(url)) else 0
+        return 2 if cache.is_cached(url, connection) else 0
     return 2
 
 
 def lease_file_path(path: str) -> AssetLease:
-    """Leases the path to a file on the Nucleus Server or locally.
+    """Borrow a file and its localized dependencies until the lease closes.
 
-    The file is localized as by :func:`retrieve_file_path`, but the local files are valid only until the returned
-    lease is closed, which removes them and releases their cached copies. Do not modify the files; copy one to change
-    it. A local file that needs no localization is returned as is.
+    Keep the lease open through the last read, including deferred USD reads. Copy a borrowed file before
+    modifying it. A local file that needs no localization is returned as is.
 
     Args:
         path: The path to the file, or a path :func:`retrieve_file_path` or :func:`lease_file_path` returned.
 
     Returns:
-        The lease, whose :attr:`~isaaclab.utils.asset_cache.AssetLease.path` is the path to the file on the local
-        machine. Close it, or use it as a context manager, once the file has been read.
+        A context manager exposing the local file as :attr:`~isaaclab.utils.asset_cache.AssetLease.path`.
 
     Raises:
         FileNotFoundError: When the requested file cannot be resolved or found, including a remote file the server
@@ -279,7 +249,7 @@ def lease_file_path(path: str) -> AssetLease:
     """
     lease = AssetLease()
     try:
-        lease.path = _localize(asset_cache.leased_source(path) or path, lambda: lease, None, False)
+        lease.path = _localize(get_asset_source(path, leased_only=True) or path, lease=lease)
     except BaseException:
         lease.close()
         raise
@@ -289,12 +259,9 @@ def lease_file_path(path: str) -> AssetLease:
 def retrieve_file_path(path: str, download_dir: str | None = None, force_download: bool = False) -> str:
     """Retrieves the path to a file on the Nucleus Server or locally.
 
-    Remote files are served from the local asset cache, which checks a file against the server and downloads it only
-    when it does not hold the server's version. Without a download directory, the returned file is borrowed until the
-    process exits: do not modify it, and copy it to change it. Later retrievals in the process reuse the borrowed files
-    without asking the server again, even when the server has changed or deleted them since. Use
-    :func:`lease_file_path` to release the files earlier. With a download directory, remote files and rewritten USD
-    layers are saved there as independent files that outlive the process.
+    Without a download directory, the process borrows remote files until exit. Do not modify them. An existing
+    borrow stays valid even if the server changes or deletes the file. Use :func:`lease_file_path` to release
+    files earlier, or supply a download directory to keep independent copies.
 
     USD layers are localized in the bound resolver context without modifying authored files or
     raw downloads. Each retrieval resolves dependencies afresh while reusing downloaded files.
@@ -321,33 +288,32 @@ def retrieve_file_path(path: str, download_dir: str | None = None, force_downloa
             reports missing.
         RuntimeError: When a download fails or a resolved USD copy cannot be saved.
     """
-    source, saved_dir = _ASSET_SOURCES.get(os.path.abspath(path), (asset_cache.leased_source(path) or path, None))
+    source, saved_dir = asset_cache.session().sources.get(os.path.abspath(path), (path, None))
     download_dir = os.path.abspath(download_dir) if download_dir else saved_dir
-    return _localize(source, asset_cache.process_lease, download_dir, force_download)
+    return _localize(source, download_dir, force_download)
 
 
 def read_file(path: str) -> io.BytesIO:
-    """Reads a file from the Nucleus Server or locally.
-
-    A remote file is read from the local asset cache, which downloads it when it does not hold the server's version.
+    """Read a local or remote file into memory, releasing the delegate after the read.
 
     Args:
         path: The path to the file.
 
     Raises:
-        FileNotFoundError: When the file not found locally or on Nucleus Server.
+        FileNotFoundError: When the file does not exist.
         RuntimeError: When the remote file cannot be downloaded.
 
     Returns:
         The content of the file.
     """
-    file_status = check_file_path(path)
-    if file_status == 1:
-        with open(path, "rb") as f:
-            return io.BytesIO(f.read())
-    if file_status == 0:
+    if os.path.isfile(path):
+        content = contextlib.nullcontext(path)
+    elif _is_remote_path(path):
+        url = path.replace(os.sep, "/")
+        content = asset_cache.session().fetch(url, _connection(url))
+    else:
         raise FileNotFoundError(f"Unable to find the file: {path}")
-    with _fetch(path.replace(os.sep, "/")) as content, open(content.path, "rb") as f:
+    with content as local, open(local, "rb") as f:
         return io.BytesIO(f.read())
 
 
@@ -466,11 +432,11 @@ def _mirror_path(url: str) -> str:
     return os.path.join(parsed.scheme, netloc, *posixpath.normpath("/" + parsed.path).lstrip("/").split("/"))
 
 
-def _localize(path: str, lease: Callable[[], AssetLease], download_dir: str | None, force_download: bool) -> str:
-    """Localize a file and the USD dependencies it needs.
-
-    Remote files are presented by ``lease()``, or saved in ``download_dir`` when one is given.
-    """
+def _localize(
+    path: str, download_dir: str | None = None, force_download: bool = False, *, lease: AssetLease | None = None
+) -> str:
+    """Localize a file and its USD dependencies. Only borrowed files need a lease."""
+    cache = asset_cache.session()
     root = path
     if os.path.splitext(root)[1].lower() in _USD_EXTENSIONS:
         from pxr import Ar, Sdf, UsdShade, UsdUtils  # noqa: PLC0415
@@ -486,25 +452,28 @@ def _localize(path: str, lease: Callable[[], AssetLease], download_dir: str | No
     localized = {}
     copies = {}
 
+    def borrow() -> AssetLease:
+        return lease if lease is not None else cache.lease
+
     def copy_path(source: str) -> str:
         # the directory of rewritten copies is chosen only once a layer needs one
         nonlocal copy_dir
         if not copy_dir:
-            copy_dir = os.path.join(download_dir or lease().directory, f"isaaclab_usd_{uuid.uuid4().hex}")
+            copy_dir = os.path.join(download_dir or borrow().directory, f"isaaclab_usd_{uuid.uuid4().hex}")
         return os.path.join(copy_dir, copies[source])
 
     def lent(url: str) -> str:
         # a file the lease already lends is used without asking the server again, unless forced
-        return lease().presented(url) if download_dir is None and not force_download else ""
+        return borrow().presented(url) if download_dir is None and not force_download else ""
 
     def local_file(source: str) -> str:
         if not _is_remote_path(source):
             if not os.path.isfile(source):
                 raise FileNotFoundError(f"Unable to find the file: {source}")
             return source
-        if download_dir is None:
-            return lent(source) or lease().present(_fetch(source), _mirror_path(source), source)
-        return _save(source, download_dir, force_download)
+        if download_dir is not None:
+            return _save(source, download_dir, force_download)
+        return lent(source) or borrow().present(cache.fetch(source, _connection(source)), _mirror_path(source), source)
 
     def available_file(url: str) -> str:
         # the fetch asks the server whether the file exists, so it is not asked beforehand
@@ -570,9 +539,9 @@ def _localize(path: str, lease: Callable[[], AssetLease], download_dir: str | No
         if not layer.Export(output):
             raise RuntimeError(f"Unable to save resolved USD layer: {output}")
         if download_dir is None:
-            lease().register(output, source)
+            borrow().register(output, source)
         else:
-            _ASSET_SOURCES[os.path.abspath(output)] = (source, download_dir)
+            cache.sources[os.path.abspath(output)] = (source, download_dir)
         return output
 
     from ..app.loading_screen import report_activity
@@ -584,58 +553,39 @@ def _localize(path: str, lease: Callable[[], AssetLease], download_dir: str | No
         report_activity(None)
 
 
-def _fetch(url: str) -> ovstorage.LocalDelegate | asset_cache.DownloadedFile:
-    """Return a local copy of the server's version of ``url``, which the caller closes.
-
-    Raises:
-        FileNotFoundError: When the server does not have the file.
-        RuntimeError: When the download fails.
-    """
-    try:
-        return asset_cache.fetch(url, _connection(url))
-    except ovstorage.NotFoundError as exc:
-        raise FileNotFoundError(f"Unable to find the file: {url}") from exc
-    except ovstorage.Error as exc:
-        raise RuntimeError(f"Unable to copy file: '{url}' ({exc})") from exc
-
-
 def _save(url: str, download_dir: str, force_download: bool) -> str:
-    """Save an independent copy of ``url`` in ``download_dir``, keeping a saved copy of the server's version.
-
-    Saves of one copy, in this process or in others, take turns, so the copy holds the latest version fetched.
-
-    Raises:
-        FileNotFoundError: When the server does not have the file.
-        RuntimeError: When the download fails, unless the server cannot be reached and a copy was saved before.
-    """
+    """Serialize refreshes of a caller-owned copy, falling back to it only during an outage."""
     target = os.path.join(download_dir, _mirror_path(url))
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    cache = asset_cache.session()
     with FileLock(f"{target}.lock"):
         try:
-            content = asset_cache.fetch(url, _connection(url))
-        except ovstorage.NotFoundError as exc:
-            raise FileNotFoundError(f"Unable to find the file: {url}") from exc
-        except ovstorage.Error as exc:
+            delegate = cache.fetch(url, _connection(url))
+        except RuntimeError:
             # a saved copy stands in for the server only while the server cannot be reached
             if not os.path.isfile(target) or not _server_unreachable(url):
-                raise RuntimeError(f"Unable to copy file: '{url}' ({exc})") from exc
+                raise
             logger.warning(
                 "Asset server did not respond for '%s'. Using the saved copy at '%s', which may be out of date.",
                 url,
                 target,
             )
         else:
-            with content:
-                if force_download or not os.path.isfile(target) or not filecmp.cmp(target, content.path, shallow=False):
-                    _copy_atomically(content.path, target)
-    _ASSET_SOURCES[os.path.abspath(target)] = (url, download_dir)
+            with delegate:
+                if (
+                    force_download
+                    or not os.path.isfile(target)
+                    or not filecmp.cmp(target, delegate.path, shallow=False)
+                ):
+                    _copy_atomically(delegate.path, target)
+    cache.sources[os.path.abspath(target)] = (url, download_dir)
     return target
 
 
 def _server_unreachable(url: str) -> bool:
     """Whether the server holding ``url`` cannot be reached at the moment."""
     try:
-        asset_cache.stat(url, _connection(url))
+        asset_cache.session().stat(url, _connection(url))
     except ovstorage.TransientBucketError:
         return True
     except ovstorage.Error:
@@ -645,7 +595,6 @@ def _server_unreachable(url: str) -> bool:
 
 def _copy_atomically(source: str, target: str) -> None:
     """Replace ``target`` with an independent copy of ``source``, so readers never see a partial file."""
-    os.makedirs(os.path.dirname(target), exist_ok=True)
     temporary_path = f"{target}.{uuid.uuid4().hex}.partial"
     try:
         shutil.copyfile(source, temporary_path)
