@@ -34,7 +34,7 @@ from isaaclab_visualizers.newton import NewtonGLBackendCfg
 
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.visualizers import VisualizerCfg
 
 if TYPE_CHECKING:
@@ -715,7 +715,7 @@ def create_scene_cfg(container_usd: str, island_usd: str, bowl_usd: str):
         cfg.container.spawn.mass_props = sim_utils.MassCfg(mass=0.45)
         # Keep the exact fluid passage open; the initial particles retain their larger clearance.
         cfg.container.spawn.collision_props[1].contact_margin = 0.0005
-        cfg.container.spawn.rigid_contact_usd = str(prepared_contact_path(Path(container_usd)))
+        cfg.container.spawn.rigid_contact_usd = str(prepared_contact_path(container_usd))
         cfg.container.spawn.visual_material = sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 1.0, 1.0))
         cfg.robot_pedestal = AssetBaseCfg(
             prim_path="/World/RobotPedestal",
@@ -797,15 +797,12 @@ def main() -> None:
             from rizon_sharpa_teapot import configured_asset_path
 
             configured_asset_path()
-        container_usd = retrieve_file_path(args_cli.container_usd)
-        island_usd = retrieve_file_path(args_cli.island_usd)
-        bowl_usd = retrieve_file_path(args_cli.bowl_usd)
 
         import isaaclab.sim as sim_utils
         from isaaclab.scene import InteractiveScene
 
         sim = sim_utils.SimulationContext(sim_cfg)
-        scene = InteractiveScene(create_scene_cfg(container_usd, island_usd, bowl_usd), sim)
+        scene = InteractiveScene(create_scene_cfg(args_cli.container_usd, args_cli.island_usd, args_cli.bowl_usd), sim)
         sim.reset()
         robot_motion = None
         if ROBOT_ENABLED:

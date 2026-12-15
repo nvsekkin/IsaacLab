@@ -15,7 +15,7 @@ import warp as wp
 
 import isaaclab.sim as sim_utils
 from isaaclab.assets import AssetBaseCfg
-from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 
 from .workcell import (
     FLOOR_OFFSET_M,
@@ -71,7 +71,7 @@ def add_gl_visuals(env: GB300SharpaInsertionEnv, rack_path: str) -> None:
     viewers = [viz for viz in env.sim.visualizers if viz.cfg.backend.visualizer_type == "newton"]
     if not viewers:
         return
-    stage = Usd.Stage.Open(retrieve_file_path(rack_path))
+    stage = Usd.Stage.Open(rack_path)
     transform = np.eye(4)
     transform[:3, :3] = ((0, 1, 0), (-1, 0, 0), (0, 0, 1))
     transform[:3, 3] = GB300_PRESENTATION_TRANSLATION_E

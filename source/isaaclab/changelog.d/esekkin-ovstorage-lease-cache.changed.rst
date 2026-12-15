@@ -1,15 +1,9 @@
-* **Breaking:** Changed :func:`~isaaclab.utils.assets.retrieve_file_path` to borrow remote files until process or
-  worker exit. Do not modify borrowed files. Use ``download_dir`` for persistent, writable copies or
-  :func:`~isaaclab.utils.assets.lease_file_path` to release files after the last reader finishes.
-* **Breaking:** Changed fresh lookups to respect remote deletions. Prior borrows stay valid and are reused unless
-  ``force_download=True``. During an outage, the cache can serve the last validated revision.
-* Changed remote asset access in workers forked after OVStorage starts to raise ``RuntimeError`` instead of hanging.
+* **Breaking:** Changed USD composition to use the host's OpenUSD resolver. Bind the OVStorage USD resolver for
+  remote stages and pass original identifiers to OpenUSD. :func:`~isaaclab.utils.assets.retrieve_file_path`
+  retrieves a single file without downloading dependencies or rewriting layers.
+* **Breaking:** Changed default remote file retrieval to borrow a read-only file until worker or process exit.
+  Use ``download_dir`` for persistent, writable copies. Existing borrows remain valid across forced refreshes.
+* **Breaking:** Changed fresh file lookups to respect remote deletions. Only revisions validated with a strong ETag
+  are available from the cache during an outage.
+* Changed remote access in workers forked after OVStorage starts to raise ``RuntimeError`` instead of hanging.
   Start workers before the first remote access, or use ``spawn`` or a clean ``forkserver``.
-* **Breaking:** Changed remote files that the server reports without a strong ETag to be downloaded again in each
-  process and to be unavailable while the server cannot be reached, because the asset cache keeps only files with a
-  strong ETag. Pass a ``download_dir`` to keep copies of them.
-* Changed :func:`~isaaclab.utils.assets.retrieve_file_path` with a ``download_dir`` to keep a saved copy while its
-  contents match the server's version, without the ``.isaaclab-cache.json`` file recorded beside it, and to overwrite
-  it when ``force_download`` is set.
-* Changed USD exports to reference the source of files lent by :func:`~isaaclab.utils.assets.retrieve_file_path`, which
-  are removed when the process exits.

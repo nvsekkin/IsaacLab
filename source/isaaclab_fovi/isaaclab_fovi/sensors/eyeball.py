@@ -14,7 +14,7 @@ import torch
 import warp as wp
 
 from isaaclab.sim import SimulationContext
-from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR, check_file_path, retrieve_file_path
+from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 from isaaclab.utils.math import quat_apply, quat_from_matrix, quat_mul
 
 logger = logging.getLogger(__name__)
@@ -69,7 +69,9 @@ class ViewerEyeball:
         """Whether :data:`EYEBALL_USD` exists, locally or on the Nucleus server, checked once per process. A warning
         is logged when it does not, and the cameras then draw no eyeball."""
         if cls._available is None:
-            cls._available = check_file_path(EYEBALL_USD) != 0
+            from pxr import Sdf
+
+            cls._available = Sdf.Layer.FindOrOpen(EYEBALL_USD) is not None
             if not cls._available:
                 logger.warning("The eyeball asset is not available, so no eyeball is drawn: %s", EYEBALL_USD)
         return cls._available
@@ -82,7 +84,7 @@ class ViewerEyeball:
             from pxr import Usd, UsdGeom, UsdShade
 
             parts = []
-            stage = Usd.Stage.Open(retrieve_file_path(EYEBALL_USD))  # The traversal needs the stage alive.
+            stage = Usd.Stage.Open(EYEBALL_USD)  # The traversal needs the stage alive.
             for prim in stage.Traverse():
                 material = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
                 if not material or not prim.IsA(UsdGeom.Mesh):

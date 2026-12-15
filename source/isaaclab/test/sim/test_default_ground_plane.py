@@ -11,7 +11,7 @@ from PIL import Image
 from pxr import Usd, UsdGeom, UsdShade
 
 from isaaclab.sim.spawners.from_files import from_files_cfg
-from isaaclab.utils.assets import retrieve_file_path
+from isaaclab.utils.assets import check_file_path, read_file
 
 USD_PATH = from_files_cfg._DEFAULT_GROUND_PLANE_USD
 NVIDIA_GREEN = (118, 185, 0)
@@ -24,7 +24,7 @@ SMOOTH = 166
 @pytest.fixture(scope="module")
 def default_ground_plane_asset() -> Usd.Stage:
     """Retrieve and compose the ground-plane USD from Nucleus."""
-    return Usd.Stage.Open(retrieve_file_path(USD_PATH))
+    return Usd.Stage.Open(USD_PATH)
 
 
 def test_default_ground_plane_usd_contract(default_ground_plane_asset: Usd.Stage):
@@ -64,15 +64,15 @@ def test_default_ground_plane_usd_contract(default_ground_plane_asset: Usd.Stage
         ("diffuse_texture", "default_ground_plane_albedo.png"),
         ("reflectionroughness_texture", "default_ground_plane_roughness.png"),
     ):
-        texture_path = Path(shader.GetInput(input_name).Get().resolvedPath)
-        assert texture_path.name == filename
-        assert texture_path.is_file()
+        texture_path = shader.GetInput(input_name).Get().resolvedPath
+        assert Path(texture_path).name == filename
+        assert check_file_path(texture_path)
 
 
 def test_default_ground_plane_texture_contract(default_ground_plane_asset: Usd.Stage):
     """Validate the 1 m checker cells and 2 m NVIDIA-green landmarks."""
     shader = UsdShade.Shader.Get(default_ground_plane_asset, "/World/Looks/theGrid/Shader")
-    with Image.open(shader.GetInput("diffuse_texture").Get().resolvedPath) as image:
+    with Image.open(read_file(shader.GetInput("diffuse_texture").Get().resolvedPath)) as image:
         assert image.size == (512, 512)
         assert set(image.get_flattened_data()) == {OFF_WHITE, DARK_GREY, NVIDIA_GREEN}
 
@@ -87,7 +87,7 @@ def test_default_ground_plane_texture_contract(default_ground_plane_asset: Usd.S
         for corner in ((0, 0), (image.width - 1, 0), (0, image.height - 1), (image.width - 1,) * 2):
             assert image.getpixel(corner) == NVIDIA_GREEN
 
-    with Image.open(shader.GetInput("reflectionroughness_texture").Get().resolvedPath) as image:
+    with Image.open(read_file(shader.GetInput("reflectionroughness_texture").Get().resolvedPath)) as image:
         assert image.size == (512, 512)
         assert set(image.get_flattened_data()) == {SMOOTH, ROUGH}
         assert image.getpixel((128, 128)) == ROUGH

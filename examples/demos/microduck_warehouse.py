@@ -46,7 +46,7 @@ from isaaclab.envs import ManagerBasedEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass, instantiate
-from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 from isaaclab.visualizers import SceneCameraCfg, VisualizerCfg
 
 from isaaclab_tasks.utils import preset
@@ -127,7 +127,7 @@ def main() -> None:
         from pxr import UsdGeom
 
         stage = sim_utils.create_new_stage()
-        stage.GetRootLayer().subLayerPaths = [retrieve_file_path(WAREHOUSE_USD)]
+        stage.GetRootLayer().subLayerPaths = [WAREHOUSE_USD]
         source_camera = UsdGeom.Camera(stage.GetPrimAtPath(cfg.camera_path))
         if not source_camera:
             raise ValueError(f"No USD camera at {cfg.camera_path!r} in {WAREHOUSE_USD!r}.")

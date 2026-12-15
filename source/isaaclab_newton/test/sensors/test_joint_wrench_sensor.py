@@ -33,7 +33,7 @@ from isaaclab.sim import SimulationCfg
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass, replace
 from isaaclab.utils import math as math_utils
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 
 from isaaclab_assets.robots.ant import ANT_CFG
 
@@ -231,7 +231,7 @@ def test_interior_joint_wrench_at_rest(sim, tmp_path, fixed_pole):
     if fixed_pole:
         scene_cfg.robot.actuators.pop("pole_actuator")
         scene_cfg.robot.init_state.joint_pos.pop("cart_to_pole")
-        stage = Usd.Stage.Open(retrieve_file_path(scene_cfg.robot.spawn.usd_path))
+        stage = Usd.Stage.Open(scene_cfg.robot.spawn.usd_path)
         stage.SetEditTarget(stage.GetSessionLayer())
         pole_joint = next(prim for prim in stage.Traverse() if prim.GetName() == "cart_to_pole")
         UsdPhysics.FixedJoint.Define(stage, pole_joint.GetPath())

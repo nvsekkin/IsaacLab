@@ -20,23 +20,20 @@ import pytest
 
 from pxr import Usd, UsdPhysics
 
-from isaaclab.utils.assets import retrieve_file_path
+from isaaclab.utils.assets import check_file_path
 
 _ENV_ROBOT = "{ENV_REGEX_NS}/Robot"
 
 
-def _retrieve_asset(usd_path: str) -> str:
-    try:
-        return retrieve_file_path(usd_path)
-    except (FileNotFoundError, RuntimeError) as exc:
-        # The asset server is optional for local test runs: it may be unreachable or fail the download.
-        pytest.skip(f"Robot asset is unavailable: {exc}")
+def _require_asset(usd_path: str) -> str:
+    if not check_file_path(usd_path):
+        pytest.skip(f"Robot asset is unavailable: {usd_path}")
+    return usd_path
 
 
 def _open_asset(usd_path: str) -> Usd.Stage:
-    local_path = _retrieve_asset(usd_path)
-    stage = Usd.Stage.Open(local_path)
-    assert stage is not None, local_path
+    stage = Usd.Stage.Open(_require_asset(usd_path))
+    assert stage is not None, usd_path
     return stage
 
 
@@ -268,7 +265,7 @@ def test_xr_head_exclusions_hide_only_visual_head_meshes(task):
     # Reference the robot where the single-environment scene spawns it.
     stage = Usd.Stage.CreateInMemory()
     stage.DefinePrim("/World/envs/env_0/Robot").GetReferences().AddReference(
-        _retrieve_asset(cfg.scene.robot.spawn.usd_path)
+        _require_asset(cfg.scene.robot.spawn.usd_path)
     )
     session_sublayers = list(stage.GetSessionLayer().subLayerPaths)
     with exclude_visual_meshes(stage, cfg.xr.excluded_visual_meshes) as paths:

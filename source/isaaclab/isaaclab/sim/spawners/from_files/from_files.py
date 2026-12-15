@@ -6,13 +6,9 @@
 from __future__ import annotations
 
 import logging
-import os
-import tempfile
-from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import numpy as np
-from filelock import FileLock
 
 from ... import converters, schemas
 from ...utils import (
@@ -671,31 +667,21 @@ def spawn_from_usd_file(
         raise ValueError("Deformable bodies collide through their simulation mesh and take no 'mesh_collision_props'.")
     is_usd_file = isinstance(cfg, from_files_cfg.UsdFileCfg)
     variants = cfg.variants if is_usd_file else None
-    # In distributed training, serialize asset download and USD stage composition
-    # across ranks to prevent file I/O races. Concurrent mmap reads/writes on
-    # the same cached USD files cause segfaults in Sdf_CrateFile::_MmapStream::Read.
-    _world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
-
-    if _world_size > 1:
-        lock = FileLock(os.path.join(tempfile.gettempdir(), "isaaclab_usd_spawn.lock"))
+    stage = get_current_stage()
+    if not stage.GetPrimAtPath(prim_path).IsValid():
+        create_prim(
+            prim_path,
+            usd_path=usd_path,
+            variants=variants,
+            translation=translation,
+            orientation=orientation,
+            scale=cfg.scale,
+            stage=stage,
+        )
     else:
-        lock = nullcontext()
-    with lock:
-        stage = get_current_stage()
-        if not stage.GetPrimAtPath(prim_path).IsValid():
-            create_prim(
-                prim_path,
-                usd_path=usd_path,
-                variants=variants,
-                translation=translation,
-                orientation=orientation,
-                scale=cfg.scale,
-                stage=stage,
-            )
-        else:
-            logger.warning(f"A prim already exists at prim path: '{prim_path}'.")
-            if variants:
-                select_usd_variants(prim_path, variants, stage=stage)
+        logger.warning(f"A prim already exists at prim path: '{prim_path}'.")
+        if variants:
+            select_usd_variants(prim_path, variants, stage=stage)
     # make instance proxies editable before any override tries to author properties on them
     if cfg.make_uninstanceable:
         make_uninstanceable(prim_path, stage=stage)

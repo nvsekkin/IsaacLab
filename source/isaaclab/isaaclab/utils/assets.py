@@ -3,48 +3,45 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Sub-module that defines the host-server where assets and resources are stored.
+"""Asset locations and single-file access for readers that require bytes or a filesystem path.
 
-By default, we use the Isaac Sim Nucleus Server for hosting assets and resources. This makes
-distribution of the assets easier and makes the repository smaller in size code-wise.
-
-Remote assets are served from a local cache, described in :mod:`isaaclab.utils.asset_cache`. Retrieved
-files are lent: :func:`retrieve_file_path` lends them until the process exits, and :func:`lease_file_path`
-until the returned lease is closed. Pass a download directory to :func:`retrieve_file_path` to save
-independent copies that outlive the process instead.
-
-For more information, please check information on `Omniverse Nucleus`_.
-
-.. _Omniverse Nucleus: https://docs.omniverse.nvidia.com/nucleus/latest/overview/overview.html
+Pass original identifiers to OpenUSD for composition. The host's OVStorage resolver
+provides remote layers, including references, payloads and packages.
 """
 
+import asyncio
 import contextlib
 import filecmp
+import functools
+import hashlib
 import io
 import logging
-import ntpath
 import os
 import posixpath
 import re
 import shutil
+import tempfile
+import threading
 import uuid
 import warnings
-from collections.abc import Sequence
-from typing import Any, Literal, NotRequired, TypedDict
+from collections.abc import Coroutine, Iterator, Sequence
+from multiprocessing.util import Finalize
+from pathlib import Path
+from typing import Any, BinaryIO, Literal, NotRequired, TypedDict, TypeVar
 from urllib.parse import urlparse
 
 import ovstorage
 from filelock import FileLock
+from ovstorage.byte_cache import ByteCache
+from ovstorage.plugin import PluginBackend
+from ovstorage.redirect_follower import RedirectFollower
 
 from ..paths import ISAACLAB_ROOT
-from . import asset_cache
-from .asset_cache import AssetLease
 
 logger = logging.getLogger(__name__)
 
-# USDZ packages own their internal dependency layout and must not be rewritten.
-_USD_EXTENSIONS = {".usd", ".usda", ".usdc"}
-
+_MAX_CACHE_BYTES = 10 * 1024**3
+_T = TypeVar("_T")
 
 _KIT_EXPERIENCE_PATH = str(ISAACLAB_ROOT / "apps" / "isaaclab.python.kit")
 
@@ -182,24 +179,110 @@ SIMREADY_SEARCH_SERVICE_ENDPOINT: str = "https://search.simready.omniverse.nvidi
 """Default SimReady USD-Search service endpoint."""
 
 
-def get_asset_source(path: str, leased_only: bool = False) -> str:
-    """Return the original asset path for a borrowed file or a copy saved by this process.
+class _FileSession:
+    """Keep native delegates alive for readers that only accept a filename."""
 
-    Args:
-        path: Local path, for example a reference in a USD layer.
-        leased_only: Exclude persistent copies saved in a download directory.
+    def __init__(self) -> None:
+        parent = os.getenv("XDG_CACHE_HOME") or os.getenv("LOCALAPPDATA") or Path.home() / ".cache"
+        self.root = Path(parent).absolute() / "isaaclab" / "ovstorage"
+        self.sources: dict[str, tuple[str, str | None]] = {}
+        self.borrowed: dict[str, tuple[str, str]] = {}
+        self.lock = threading.RLock()
+        self._stacks: dict[tuple, ovstorage.LayerBase] = {}
+        self._loop: ovstorage.OwnedLoop | None = None
+        self._directory: Path | None = None
+        self._resources = contextlib.ExitStack()
+        # Bind cleanup to this session, including normal multiprocessing worker exit.
+        self.close = Finalize(None, self._resources.close, exitpriority=0)
 
-    Returns:
-        The source URL or local path, or ``""`` if the file is unknown.
-    """
-    source, saved_dir = asset_cache.session().sources.get(os.path.abspath(path), ("", None))
+    def run(self, operation: Coroutine[Any, Any, _T]) -> _T:
+        with self.lock:
+            if self._loop is None:
+                self._loop = self._resources.enter_context(ovstorage.OwnedLoop())
+                self._resources.callback(self._stacks.clear)
+            loop = self._loop.loop
+        return asyncio.run_coroutine_threadsafe(operation, loop).result()
+
+    def stack(self, url: str, *, fill: bool = False) -> ovstorage.LayerBase:
+        """Only the redirect follower can materialize a miss. The bare remote provider can still stat."""
+        kind, config = _connection(url)
+        key = (kind, tuple(config.items()), fill)
+        with self.lock:
+            if key not in self._stacks:
+                request = ovstorage.ConnectionRequest(kind)
+                for name, value in config.items():
+                    request.add_config(name, ovstorage.ConfigValue.string(value))
+                cache = {
+                    "cache_root": ovstorage.ConfigValue.string(str(self.root / "blobs")),
+                    "state_root": ovstorage.ConfigValue.string(str(self.root / "state")),
+                    "max_bytes": ovstorage.ConfigValue.int_(_MAX_CACHE_BYTES),
+                }
+                stack = ovstorage.Stack(root="cache").with_registry(
+                    ovstorage.PluginRegistry([ovstorage.bundled_plugins_dir()])
+                )
+                stack.wrapper(ByteCache("cache", "redirects" if fill else "origin", cache))
+                if fill:
+                    stack.wrapper(RedirectFollower("redirects", "origin"))
+                stack.backend(PluginBackend(kind, "origin")).connection("origin", request)
+                self._stacks[key] = self.run(stack.build())
+            return self._stacks[key]
+
+    def materialize(self, url: str) -> ovstorage.LocalDelegate:
+        """Borrow one file from OVStorage, sharing cold downloads across workers."""
+        try:
+            lookup = self.stack(url)
+            try:
+                return self.run(lookup.materialize(url))
+            except ovstorage.UnsupportedError:
+                stripe = hashlib.sha256(ovstorage.address.parse(url).encode()).hexdigest()[:2]
+                with FileLock(self.root / f"fill-{stripe}.lock"):
+                    return self.run(self.stack(url, fill=True).materialize(url))
+        except ovstorage.NotFoundError as exc:
+            raise FileNotFoundError(url) from exc
+        except ovstorage.Error as exc:
+            raise RuntimeError(f"Unable to retrieve '{url}' ({exc})") from exc
+
+    def borrow(self, url: str, refresh: bool) -> str:
+        """Preserve the filename for format-sensitive readers such as ONNX and NumPy."""
+        with self.lock:
+            if not refresh and url in self.borrowed:
+                return self.borrowed[url][0]
+        with contextlib.ExitStack() as pending:
+            delegate = pending.enter_context(self.materialize(url))
+            with self.lock:
+                previous = self.borrowed.get(url)
+                if previous and previous[1] == delegate.path:
+                    return previous[0]
+                if self._directory is None:
+                    self._directory = _new_view(self.root / "views", self._resources)
+                relative = _mirror_path(url)
+                target = self._directory / relative
+                if previous or os.path.lexists(target):
+                    target = self._directory / uuid.uuid4().hex / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(delegate, target)
+                except OSError:
+                    shutil.copyfile(delegate, target)
+                self._resources.enter_context(pending.pop_all())
+                self.sources[str(target)] = (url, None)
+                self.borrowed[url] = (str(target), delegate.path)
+                return str(target)
+
+
+@functools.cache
+def _files() -> _FileSession:
+    return _FileSession()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_files.cache_clear)
+
+
+def unmirror_file_path(path: str, *, leased_only: bool = False) -> str:
+    """Return a retrieved file's URL, or ``""`` if unknown. Set ``leased_only`` to exclude persistent copies."""
+    source, saved_dir = _files().sources.get(os.path.abspath(path), ("", None))
     return "" if leased_only and saved_dir is not None else source
-
-
-def unmirror_file_path(path: str) -> str:
-    """Return the remote URL of a file retrieved by this process, or ``""`` for local and unknown paths."""
-    source = get_asset_source(path)
-    return source if _is_remote_path(source) else ""
 
 
 def check_file_path(path: str) -> Literal[0, 1, 2]:
@@ -219,78 +302,59 @@ def check_file_path(path: str) -> Literal[0, 1, 2]:
     if not _is_remote_path(path):
         return 0
     url = path.replace(os.sep, "/")
-    cache = asset_cache.session()
-    connection = _connection(url)
+    files = _files()
     try:
-        cache.stat(url, connection)
+        files.run(files.stack(url).stat(url))
     except ovstorage.NotFoundError:
         return 0
     except ovstorage.Error:
-        return 2 if cache.is_cached(url, connection) else 0
+        try:
+            files.run(files.stack(url).materialize(url)).close()
+        except ovstorage.Error:
+            return 0
     return 2
 
 
-def lease_file_path(path: str) -> AssetLease:
-    """Borrow a file and its localized dependencies until the lease closes.
-
-    Keep the lease open through the last read, including deferred USD reads. Copy a borrowed file before
-    modifying it. A local file that needs no localization is returned as is.
-
-    Args:
-        path: The path to the file, or a path :func:`retrieve_file_path` or :func:`lease_file_path` returned.
-
-    Returns:
-        A context manager exposing the local file as :attr:`~isaaclab.utils.asset_cache.AssetLease.path`.
-
-    Raises:
-        FileNotFoundError: When the requested file cannot be resolved or found, including a remote file the server
-            reports missing.
-        RuntimeError: When a download fails or a resolved USD copy cannot be saved.
-    """
-    lease = AssetLease()
-    try:
-        lease.path = _localize(get_asset_source(path, leased_only=True) or path, lease=lease)
-    except BaseException:
-        lease.close()
-        raise
-    return lease
+@contextlib.contextmanager
+def lease_file_path(path: str) -> Iterator[str]:
+    """Borrow a read-only file for the duration of the context. The native path may have no extension."""
+    if os.path.isfile(path):
+        yield os.path.abspath(path)
+    elif _is_remote_path(path):
+        with _files().materialize(path.replace(os.sep, "/")) as delegate:
+            yield delegate.path
+    else:
+        raise FileNotFoundError(path)
 
 
 def retrieve_file_path(path: str, download_dir: str | None = None, force_download: bool = False) -> str:
-    """Retrieves the path to a file on the Nucleus Server or locally.
+    """Return a named local file for a filesystem reader.
 
-    Without a download directory, the process borrows remote files until exit. Do not modify them. An existing
-    borrow stays valid even if the server changes or deletes the file. Use :func:`lease_file_path` to release
-    files earlier, or supply a download directory to keep independent copies.
-
-    USD layers are localized in the bound resolver context without modifying authored files or
-    raw downloads. Each retrieval resolves dependencies afresh while reusing downloaded files.
-    Unresolved references retain their anchors; USD decides which the selected composition requires.
-    Asset path expressions stay intact for USD to evaluate during composition.
-    MDL modules, UDIM textures, and USDZ contents keep their native loader's dependency handling.
-    Localization does not validate composition or rendering readiness.
+    Pass the original identifier to OpenUSD for composition. This function retrieves one file, not its dependencies.
 
     Args:
-        path: The path to the file, or a path an earlier retrieval returned.
-        download_dir: Directory to save remote files and rewritten USD layers in. Defaults to None, in which case the
-            files are lent until the process exits, or saved in the directory an earlier retrieval of :paramref:`path`
-            saved it in.
-        force_download: Whether to check files borrowed earlier in the process against the server again, and to
-            overwrite copies already saved in the download directory. Defaults to False, in which case borrowed files
-            are reused, and a saved copy that matches the server's version is kept, and used while the server cannot be
-            reached.
+        path: Local path, remote URL, or a path returned by an earlier retrieval.
+        download_dir: Save an independent copy here. Otherwise reuse a prior save or borrow until process exit.
+        force_download: Revalidate a borrowed file or overwrite a saved copy. Earlier borrows stay valid.
 
     Returns:
-        The path to the file on the local machine.
+        The local path. Do not modify borrowed files.
 
     Raises:
-        FileNotFoundError: When the requested file cannot be resolved or found, including a remote file the server
-            reports missing.
-        RuntimeError: When a download fails or a resolved USD copy cannot be saved.
+        FileNotFoundError: When the requested file is missing.
+        RuntimeError: When the download fails.
     """
-    source, saved_dir = asset_cache.session().sources.get(os.path.abspath(path), (path, None))
+    files = _files()
+    source, saved_dir = files.sources.get(os.path.abspath(path), (path, None))
+    if not _is_remote_path(source):
+        if not os.path.isfile(source):
+            raise FileNotFoundError(source)
+        return os.path.abspath(source)
+    url = source.replace(os.sep, "/")
     download_dir = os.path.abspath(download_dir) if download_dir else saved_dir
-    return _localize(source, download_dir, force_download)
+    if download_dir is not None:
+        return _save(url, download_dir, force_download)
+    return files.borrow(url, force_download)
 
 
 def read_file(path: str) -> io.BytesIO:
@@ -306,14 +370,7 @@ def read_file(path: str) -> io.BytesIO:
     Returns:
         The content of the file.
     """
-    if os.path.isfile(path):
-        content = contextlib.nullcontext(path)
-    elif _is_remote_path(path):
-        url = path.replace(os.sep, "/")
-        content = asset_cache.session().fetch(url, _connection(url))
-    else:
-        raise FileNotFoundError(f"Unable to find the file: {path}")
-    with content as local, open(local, "rb") as f:
+    with lease_file_path(path) as local, open(local, "rb") as f:
         return io.BytesIO(f.read())
 
 
@@ -376,30 +433,6 @@ def search_simready_usd_paths(
     return [f"{ISAAC_NUCLEUS_DIR}/SimReady/{path}" for path in relative if path]
 
 
-def _resolve_reference_url(base_url: str, ref: str) -> str:
-    """Anchor a reference to its original URL or filesystem layer."""
-    ref = ref.strip()
-    if not ref:
-        return ref
-
-    parsed_ref = urlparse(ref)
-    if parsed_ref.scheme:
-        return ref
-
-    base = urlparse(base_url)
-    if not _is_remote_path(base_url):
-        path_module = ntpath if ntpath.splitdrive(base_url)[0] else os.path
-        base_dir = path_module.dirname(base_url)
-        return path_module.normpath(path_module.join(base_dir, ref))
-
-    base_dir = posixpath.dirname(base.path)
-    if ref.startswith("/"):
-        new_path = posixpath.normpath(ref)
-    else:
-        new_path = posixpath.normpath(posixpath.join(base_dir, ref))
-    return f"{base.scheme}://{base.netloc}{new_path}"
-
-
 def _is_remote_path(path: str) -> bool:
     """Return whether a path has a URL scheme rather than a Windows drive letter."""
     return len(urlparse(path).scheme) > 1 and not os.path.isabs(path)
@@ -432,135 +465,49 @@ def _mirror_path(url: str) -> str:
     return os.path.join(parsed.scheme, netloc, *posixpath.normpath("/" + parsed.path).lstrip("/").split("/"))
 
 
-def _localize(
-    path: str, download_dir: str | None = None, force_download: bool = False, *, lease: AssetLease | None = None
-) -> str:
-    """Localize a file and its USD dependencies. Only borrowed files need a lease."""
-    cache = asset_cache.session()
-    root = path
-    if os.path.splitext(root)[1].lower() in _USD_EXTENSIONS:
-        from pxr import Ar, Sdf, UsdShade, UsdUtils  # noqa: PLC0415
+def _new_view(root: Path, resources: contextlib.ExitStack) -> Path:
+    """Reclaim abandoned filename aliases without touching OVStorage's files."""
+    root.mkdir(parents=True, exist_ok=True)
+    with FileLock(root / ".lock"):
+        for view in root.glob("lease-*"):
+            try:
+                _lock_view(view).close()
+            except OSError:
+                continue
+            shutil.rmtree(view, ignore_errors=True)
+        directory = Path(tempfile.mkdtemp(prefix="lease-", dir=root))
+        resources.callback(shutil.rmtree, directory, ignore_errors=True)
+        resources.enter_context(_lock_view(directory))
+        return directory
 
-        resolver = Ar.GetResolver()
-        if not _is_remote_path(root):
-            resolved = resolver.Resolve(root)
-            if not resolved:
-                raise FileNotFoundError(f"Unable to resolve the file: {root}")
-            root = str(resolved)
-    root = root.replace(os.sep, "/") if _is_remote_path(root) else os.path.abspath(root)
-    copy_dir = ""
-    localized = {}
-    copies = {}
 
-    def borrow() -> AssetLease:
-        return lease if lease is not None else cache.lease
-
-    def copy_path(source: str) -> str:
-        # the directory of rewritten copies is chosen only once a layer needs one
-        nonlocal copy_dir
-        if not copy_dir:
-            copy_dir = os.path.join(download_dir or borrow().directory, f"isaaclab_usd_{uuid.uuid4().hex}")
-        return os.path.join(copy_dir, copies[source])
-
-    def lent(url: str) -> str:
-        # a file the lease already lends is used without asking the server again, unless forced
-        return borrow().presented(url) if download_dir is None and not force_download else ""
-
-    def local_file(source: str) -> str:
-        if not _is_remote_path(source):
-            if not os.path.isfile(source):
-                raise FileNotFoundError(f"Unable to find the file: {source}")
-            return source
-        if download_dir is not None:
-            return _save(source, download_dir, force_download)
-        return lent(source) or borrow().present(cache.fetch(source, _connection(source)), _mirror_path(source), source)
-
-    def available_file(url: str) -> str:
-        # the fetch asks the server whether the file exists, so it is not asked beforehand
-        try:
-            return local_file(url)
-        except FileNotFoundError:
-            return ""
-        except RuntimeError:
-            # a file the server cannot be asked about and the cache does not hold stays a reference
-            if check_file_path(url):
-                raise
-            return ""
-
-    def localize(source: str, required: bool = True) -> str:
-        if source in localized:
-            return copy_path(source) if source in copies else localized[source]
-        remote = _is_remote_path(source)
-        local_path = local_file(source) if required else available_file(source)
-        localized[source] = local_path
-        if os.path.splitext(local_path)[1].lower() not in _USD_EXTENSIONS:
-            return local_path
-        layer = Sdf.Layer.OpenAsAnonymous(local_path)
-
-        # Reserve before descending so shared children and cycles have one destination.
-        copies[source] = os.path.join(str(len(localized)), os.path.basename(local_path))
-        anchor = Ar.ResolvedPath(local_path)
-        changed = False
-
-        def rewrite(ref: str) -> str:
-            nonlocal changed
-            # Older OpenUSD versions pass unevaluated expressions to the path rewrite callback.
-            if not ref or Sdf.VariableExpression.IsExpression(ref):
-                return ref
-            dependency = _resolve_reference_url(source, ref)
-            identifier = ref if _is_remote_path(ref) else resolver.CreateIdentifier(ref, anchor)
-            if UsdShade.UdimUtils.IsUdimIdentifier(ref):
-                # Keep the pattern on its source, not on a partially populated copy.
-                resolved = dependency
-                if not _is_remote_path(dependency):
-                    resolved = UsdShade.UdimUtils.ResolveUdimPath(ref, Sdf.Layer.FindOrOpen(local_path)) or dependency
-            else:
-                if not _is_remote_path(dependency):
-                    dependency = str(resolver.Resolve(identifier)) or identifier
-                if ref.endswith(".mdl"):
-                    exists = 2 if _is_remote_path(dependency) and lent(dependency) else check_file_path(dependency)
-                    # Keep native module names; anchor explicit paths to the source, not the local copy.
-                    resolved = dependency if exists or identifier != ref else identifier
-                elif _is_remote_path(dependency):
-                    resolved = localize(dependency, required=False) or dependency
-                elif check_file_path(dependency):
-                    resolved = localize(dependency)
-                else:
-                    resolved = dependency
-            changed |= resolved != (_resolve_reference_url(local_path, ref) if remote else dependency)
-            return resolved
-
-        UsdUtils.ModifyAssetPaths(layer, rewrite)
-        if not changed:
-            del copies[source]
-            return local_path
-        output = copy_path(source)
-        os.makedirs(os.path.dirname(output))
-        if not layer.Export(output):
-            raise RuntimeError(f"Unable to save resolved USD layer: {output}")
-        if download_dir is None:
-            borrow().register(output, source)
-        else:
-            cache.sources[os.path.abspath(output)] = (source, download_dir)
-        return output
-
-    from ..app.loading_screen import report_activity
-
-    report_activity("Loading assets")
+def _lock_view(directory: Path) -> BinaryIO:
+    """The descriptor owns the lock; closing an inherited descriptor must not unlock the parent's view."""
+    stream = open(directory / ".active", "a+b")  # noqa: SIM115
     try:
-        return localize(root)
-    finally:
-        report_activity(None)
+        if os.name == "nt":
+            import msvcrt  # noqa: PLC0415
+
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415
+
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        stream.close()
+        raise
+    return stream
 
 
 def _save(url: str, download_dir: str, force_download: bool) -> str:
     """Serialize refreshes of a caller-owned copy, falling back to it only during an outage."""
     target = os.path.join(download_dir, _mirror_path(url))
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    cache = asset_cache.session()
+    files = _files()
     with FileLock(f"{target}.lock"):
         try:
-            delegate = cache.fetch(url, _connection(url))
+            delegate = files.materialize(url)
         except RuntimeError:
             # a saved copy stands in for the server only while the server cannot be reached
             if not os.path.isfile(target) or not _server_unreachable(url):
@@ -578,14 +525,15 @@ def _save(url: str, download_dir: str, force_download: bool) -> str:
                     or not filecmp.cmp(target, delegate.path, shallow=False)
                 ):
                     _copy_atomically(delegate.path, target)
-    cache.sources[os.path.abspath(target)] = (url, download_dir)
+    files.sources[os.path.abspath(target)] = (url, download_dir)
     return target
 
 
 def _server_unreachable(url: str) -> bool:
     """Whether the server holding ``url`` cannot be reached at the moment."""
     try:
-        asset_cache.session().stat(url, _connection(url))
+        files = _files()
+        files.run(files.stack(url).stat(url))
     except ovstorage.TransientBucketError:
         return True
     except ovstorage.Error:

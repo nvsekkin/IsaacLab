@@ -172,7 +172,6 @@ def _sample_articulation_points(
     from pxr import Usd, UsdPhysics
 
     from isaaclab.sim.utils import get_all_matching_child_prims
-    from isaaclab.utils.assets import retrieve_file_path
 
     from ..utils import mesh_ops
     from ..utils.rigid_object_hasher import RigidObjectHasher
@@ -188,7 +187,7 @@ def _sample_articulation_points(
     point_clouds = []
     point_body_ids = []
     # A checkpoint may retain an observation mesh after the physical asset is updated.
-    geometry_stage = Usd.Stage.Open(retrieve_file_path(geometry_usd_path)) if geometry_usd_path else None
+    geometry_stage = Usd.Stage.Open(geometry_usd_path) if geometry_usd_path else None
     for body_id, body_name, body_count in zip(body_ids, body_names, body_counts, strict=True):
         if body_count == 0:
             continue

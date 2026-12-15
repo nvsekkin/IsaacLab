@@ -23,7 +23,6 @@ from PIL import Image
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.physics import PhysicsCfg
 from isaaclab.sim import SimulationCfg
-from isaaclab.utils import asset_cache
 
 from isaaclab_rl.entrypoints import common as rl_common
 from isaaclab_rl.entrypoints.common import (
@@ -235,22 +234,14 @@ def test_normalize_task_name_removes_namespace(task: str, expected: str) -> None
     assert normalize_task_name(task) == expected
 
 
-def test_checkpoint_outputs_go_to_the_run_or_for_a_lent_checkpoint_to_the_log_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Outputs of a local checkpoint go to its run directory; those of a lent remote checkpoint, removed at exit,
-    go to the experiment's log root."""
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+def test_checkpoint_log_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route outputs away from temporary checkpoints without changing local run layouts."""
     log_root = tmp_path / "logs"
     run_dir = log_root / "run"
-
     assert rl_common.checkpoint_log_dir(str(run_dir / "model.pt"), str(log_root)) == str(run_dir)
     assert rl_common.checkpoint_log_dir(str(run_dir / "nn" / "model.pt"), str(log_root), nested=True) == str(run_dir)
-    with asset_cache.AssetLease() as lease:
-        lent = lease.directory / "model.pt"
-        lent.write_bytes(b"weights")
-        lease.register(str(lent), "https://example.com/run/nn/model.pt")
-        assert rl_common.checkpoint_log_dir(str(lent), "logs", nested=True) == os.path.abspath("logs")
+    monkeypatch.setattr(rl_common, "unmirror_file_path", lambda path, *, leased_only: "https://example.com/model.pt")
+    assert rl_common.checkpoint_log_dir("borrowed/model.pt", "logs", nested=True) == os.path.abspath("logs")
 
 
 def test_create_isaaclab_env_uses_registered_torch_env_by_default(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -78,7 +78,7 @@ from isaaclab.sensors import CameraCfg
 from isaaclab.sim.schemas import UsdPhysicsCollisionCfg, UsdPhysicsRigidBodyCfg
 from isaaclab.sim.spawners.materials import UsdPhysicsRigidBodyMaterialCfg
 from isaaclab.utils import clone, configclass, instantiate
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.visualizers import VisualizerCfg
 
 if TYPE_CHECKING:
@@ -1326,7 +1326,6 @@ def main() -> None:
 
         from isaaclab.scene import InteractiveScene  # noqa: PLC0415
 
-        usd_path = retrieve_file_path(H2_PLUS_USD)
         sim = sim_utils.SimulationContext(sim_cfg)
         scene = InteractiveScene(InteractiveSceneCfg(num_envs=len(speeds), env_spacing=1.5), sim)
         positions = np.zeros((len(speeds), 3), dtype=np.float32)
@@ -1338,7 +1337,6 @@ def main() -> None:
         cfgs = {name: clone(cfg) for name, cfg in TABLECLOTH_ASSETS.items()}
         # Include cameras declared by launch in the same topology as the manually constructed assets.
         cfgs.update({name: cfg for name, cfg in vars(viewer_scene_cfg).items() if isinstance(cfg, CameraCfg)})
-        cfgs["robot"].spawn.usd_path = usd_path
         plan = cloner.clone_plan_from_env_0(scene.cfg.clone_cfg, cfgs.values(), len(speeds), 1.5, positions=positions)
         scene.articulations["robot"] = instantiate(cfgs["robot"], sim)
         _configure_h2_contacts(f"{scene.env_prim_paths[0]}/Robot", scene.stage)
@@ -1368,7 +1366,7 @@ def main() -> None:
         sim.forward()
         controller = _Controller(
             robot,
-            usd_path,
+            H2_PLUS_USD,
             step_dt,
             speeds,
             state=sim.backend_manager.backend.state_0,

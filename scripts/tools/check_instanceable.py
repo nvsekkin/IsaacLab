@@ -56,15 +56,10 @@ from isaaclab.assets import AssetBaseCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg, SimulationContext
 from isaaclab.utils import Timer, instantiate
-from isaaclab.utils.assets import check_file_path, retrieve_file_path
 
 
 def main():
     """Spawns the USD asset and clones it through the interactive scene."""
-    # check valid file path
-    if not check_file_path(args_cli.input):
-        raise ValueError(f"Invalid file path: {args_cli.input}")
-    # Load kit helper
     sim_cfg = SimulationCfg(dt=0.01, physics=PhysxCfg())
     with launch_simulation(sim_cfg, args_cli):
         sim = SimulationContext(sim_cfg)
@@ -77,10 +72,8 @@ def main():
         num_clones = args_cli.num_clones
         scene_cfg = InteractiveSceneCfg(num_envs=num_clones, env_spacing=args_cli.spacing)
         scene_cfg.light = AssetBaseCfg(prim_path="/World/Light", spawn=sim_utils.DistantLightCfg())
-        # Resolve through retrieve_file_path so Nucleus/HTTPS inputs are downloaded first; applying
-        # os.path.abspath() to a URL would prepend the working directory and corrupt it.
         scene_cfg.asset = AssetBaseCfg(
-            prim_path="{ENV_REGEX_NS}/Asset", spawn=sim_utils.UsdFileCfg(usd_path=retrieve_file_path(args_cli.input))
+            prim_path="{ENV_REGEX_NS}/Asset", spawn=sim_utils.UsdFileCfg(usd_path=args_cli.input)
         )
 
         # Create a timer to measure the cloning time

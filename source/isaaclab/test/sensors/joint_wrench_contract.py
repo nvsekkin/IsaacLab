@@ -22,7 +22,7 @@ from isaaclab.cloner import InclusionSet
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg, ImuCfg, JointWrenchSensorCfg, PvaCfg
 from isaaclab.utils import instantiate, replace
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 
 def assert_sensors_reject_partial_environment_coverage(sim, cfg) -> None:
@@ -68,7 +68,7 @@ def assert_sensors_reject_partial_environment_coverage(sim, cfg) -> None:
 @pytest.mark.integration
 def test_joint_wrench_frame(sim, tmp_path: Path) -> None:
     """A rotated, offset joint reports the analytic gravity reaction at its anchor."""
-    source = retrieve_file_path(f"{ISAAC_NUCLEUS_DIR}/Robots/IsaacSim/SimpleArticulation/revolute_articulation.usd")
+    source = f"{ISAAC_NUCLEUS_DIR}/Robots/IsaacSim/SimpleArticulation/revolute_articulation.usd"
     usd_path = str(tmp_path / "joint_wrench.usda")
     stage = Usd.Stage.CreateNew(usd_path)
     root = stage.DefinePrim("/Articulation", "Xform")

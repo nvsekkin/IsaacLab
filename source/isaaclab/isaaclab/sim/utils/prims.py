@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, ParamSpec, overload
 import torch
 
 from ...utils import to_dict
-from ...utils.assets import retrieve_file_path
 from ...utils.string import to_camel_case
 from .queries import (
     find_matching_prim_paths,
@@ -622,7 +621,7 @@ def export_prim_to_file(
     if target_layer is None:
         target_layer = Sdf.Layer.CreateNew(path)
     # open the target stage
-    target_stage = Usd.Stage.Open(target_layer)
+    target_stage = Usd.Stage.Open(target_layer, stage.GetPathResolverContext())
 
     # update stage data
     UsdGeom.SetStageUpAxis(target_stage, UsdGeom.GetStageUpAxis(stage))
@@ -998,7 +997,7 @@ def add_usd_reference(
     This function adds a reference to an external USD file at the specified prim path on the provided stage.
     If the prim does not exist, it will be created with the specified type.
 
-    The file is localized in the stage's resolver context before any prim is authored.
+    OpenUSD resolves the original identifier and its dependencies in the stage's resolver context.
 
     USD does not convert units across a reference: the stage that assembles assets corrects them. When the file's
     ``metersPerUnit`` or ``kilogramsPerUnit`` differs from the stage's, the prim is converted to the stage's units
@@ -1028,21 +1027,22 @@ def add_usd_reference(
 
     Raises:
         FileNotFoundError: When the input USD file is not found at the specified path.
-        RuntimeError: When retrieving the file or adding the USD reference fails.
+        RuntimeError: When opening the layer or adding the USD reference fails.
         ValueError: When the file's ``metersPerUnit`` differs from the stage's and the stage authors none.
     """
     from pxr import Ar, Gf, Sdf, Usd, UsdGeom, UsdPhysics  # noqa: PLC0415
 
     stage = get_current_stage() if stage is None else stage
+    # Read units with the same anchor and resolver context as the reference, before changing the stage.
     with Ar.ResolverContextBinder(stage.GetPathResolverContext()):
-        usd_path = retrieve_file_path(usd_path)
-    # the file's units are read before the stage changes, so a refused file leaves the stage as it was
-    layer = Sdf.Layer.FindOrOpen(usd_path)
-    metadata = None if layer is None else layer.pseudoRoot
+        layer = Sdf.Layer.FindOrOpenRelativeToLayer(stage.GetEditTarget().GetLayer(), usd_path)
+    if layer is None:
+        raise FileNotFoundError(f"Could not open USD layer '{usd_path}'.")
+    metadata = layer.pseudoRoot
     # stage units per file unit, which convert the file's values
     length = (
         metadata.GetInfo(UsdGeom.Tokens.metersPerUnit) / UsdGeom.GetStageMetersPerUnit(stage)
-        if metadata is not None and metadata.HasInfo(UsdGeom.Tokens.metersPerUnit)
+        if metadata.HasInfo(UsdGeom.Tokens.metersPerUnit)
         else 1.0
     )
     if not math.isclose(length, 1.0, rel_tol=1e-6) and not UsdGeom.StageHasAuthoredMetersPerUnit(stage):
@@ -1062,8 +1062,6 @@ def add_usd_reference(
     if variants:
         select_usd_variants(prim_path, variants, stage=stage)
 
-    if metadata is None:
-        return prim
     up_axis = metadata.GetInfo(UsdGeom.Tokens.upAxis)
     if metadata.HasInfo(UsdGeom.Tokens.upAxis) and up_axis != UsdGeom.GetStageUpAxis(stage):
         logger.warning(f"'{usd_path}' is {up_axis}-up, unlike the stage; its up axis is not converted.")

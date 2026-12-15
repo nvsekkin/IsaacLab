@@ -5,15 +5,12 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import http.server
 import importlib
-import json
 import logging
 import multiprocessing
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -24,7 +21,6 @@ from pathlib import Path
 import pytest
 import requests
 
-import isaaclab.utils.asset_cache as asset_cache
 import isaaclab.utils.assets as assets_utils
 
 pytestmark = pytest.mark.unit
@@ -154,28 +150,34 @@ class _AssetServer:
         """Validator mode of a URL path: ``"weak"`` or ``"none"``; others get a strong ETag."""
         self.failing: set[str] = set()
         """URL paths whose downloads fail with a server error."""
-        self._offline = threading.Event()
-        self._connections: set[socket.socket] = set()
         server = self
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args):
+                super().__init__(*args, directory=directory)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-            def setup(self) -> None:
-                super().setup()
-                server._connections.add(self.connection)
+            def send_head(self):
+                self.path = self.path.partition("?")[0]
+                server.requests.append((self.command, self.path))
+                if self.command == "GET" and self.path in server.failing:
+                    self.send_error(500)
+                    return None
+                return super().send_head()
 
-            def do_HEAD(self) -> None:
-                server._respond(self, body=False)
-
-            def do_GET(self) -> None:
-                server._respond(self, body=True)
+            def end_headers(self):
+                file = Path(self.translate_path(self.path))
+                mode = server.validators.get(self.path, "strong")
+                if file.is_file() and mode != "none":
+                    with file.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    self.send_header("ETag", f'W/"{digest}"' if mode == "weak" else f'"{digest}"')
+                super().end_headers()
 
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self._httpd.serve_forever, args=(0.02,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
 
     def downloads(self, name: str | None = None) -> int:
@@ -183,50 +185,19 @@ class _AssetServer:
         return sum(method == "GET" and name in (None, path.lstrip("/")) for method, path in self.requests)
 
     def stop(self) -> None:
-        """Become unreachable, dropping established connections."""
-        self._offline.set()
+        """Become unreachable."""
         self._httpd.shutdown()
         self._httpd.server_close()
-        for connection in list(self._connections):
-            with contextlib.suppress(OSError):
-                connection.shutdown(socket.SHUT_RDWR)
-
-    def _respond(self, handler: http.server.BaseHTTPRequestHandler, body: bool) -> None:
-        if self._offline.is_set():
-            handler.close_connection = True
-            return
-        path = handler.path.split("?")[0]
-        self.requests.append((handler.command, path))
-        file = self.directory / path.lstrip("/")
-        if not file.is_file():
-            handler.send_response(404)
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-            return
-        if body and path in self.failing:
-            handler.send_response(500)
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-            return
-        data = file.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()[:32]
-        handler.send_response(200)
-        mode = self.validators.get(path, "strong")
-        if mode != "none":
-            handler.send_header("ETag", f'"{digest}"' if mode == "strong" else f'W/"{digest}"')
-        handler.send_header("Content-Length", str(len(data)))
-        handler.end_headers()
-        if body:
-            handler.wfile.write(data)
 
 
 @pytest.fixture
 def isolated_cache(tmp_path, monkeypatch):
     """Isolate the asset cache: an empty cache directory, and no files retrieved by other tests."""
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    monkeypatch.setattr(asset_cache.session(), "sources", {})
-    yield asset_cache.cache_directory()
-    asset_cache.session().close()
+    assets_utils._files.cache_clear()
+    yield assets_utils._files().root
+    assets_utils._files().close()
+    assets_utils._files.cache_clear()
 
 
 @pytest.fixture
@@ -236,8 +207,7 @@ def asset_server(tmp_path):
     served.mkdir()
     server = _AssetServer(served)
     yield server
-    if not server._offline.is_set():
-        server.stop()
+    server.stop()
 
 
 def test_check_file_path_nucleus(isolated_cache):
@@ -256,213 +226,47 @@ def test_check_file_path_invalid(isolated_cache):
     assert assets_utils.check_file_path(usd_path) == 0
 
 
-@pytest.mark.parametrize("remote", [False, True], ids=["local", "remote"])
-def test_localized_usd_preserves_material_resource_anchors(isolated_cache, asset_server, tmp_path, remote):
-    """MDL modules and sparse UDIM tiles retain their source, not a partial local copy."""
-    from pxr import Sdf, Usd, UsdShade
+def test_single_file_access_never_walks_usd(isolated_cache, asset_server, tmp_path):
+    """Even an explicit download must preserve the bytes and leave dependencies to the USD resolver."""
+    source = asset_server.directory / "robot.usda"
+    data = b'#usda 1.0\n(subLayers = [@./base.usda@])\ndef Shader "Mat" {\n asset file = @texture.<UDIM>.png@\n}\n'
+    source.write_bytes(data)
+    with assets_utils.lease_file_path(str(source)) as local:
+        assert local == assets_utils.retrieve_file_path(str(source)) == str(source)
+    assert not isolated_cache.exists()
+    url = f"{asset_server.url}/robot.usda"
+    assert Path(assets_utils.retrieve_file_path(url)).read_bytes() == data
+    assert Path(assets_utils.retrieve_file_path(url, str(tmp_path / "saved"))).read_bytes() == data
+    assert {path for _, path in asset_server.requests} == {"/robot.usda"}
 
-    remote_layer = f"{asset_server.url}/Robots/example.usd"
-    layer = (
-        f'#usda 1.0\n(subLayers = [@{remote_layer}@])\ndef Shader "Material" {{\n'
-        " asset info:mdl:sourceAsset = @./material.mdl@\n asset unresolved = @./missing.mdl@\n"
-        " asset inputs:file = @texture.<UDIM>.png@\n}\n"
+
+@pytest.mark.skipif(importlib.util.find_spec("ovstorage_usd_resolver") is None, reason="requires the host USD resolver")
+def test_remote_reference_composes_with_host_resolver(asset_server, tmp_path):
+    """The host routes an authored URI and its relative sublayer through OVStorage."""
+    (asset_server.directory / "robot.usda").write_text(
+        '#usda 1.0\n(defaultPrim = "Robot"\n subLayers = [@./base.usda@])\ndef Xform "Robot" {}\n'
     )
-    module = 'mdl 1.7;\nimport ::anno::*;\nexport material example() [[anno::description("wood.png")]] = material();\n'
-    payloads = {"scene.usda": layer, "material.mdl": module, "texture.1002.png": "tile", "texture.1004.png": "tile"}
-    local = tmp_path / "local"
-    local.mkdir()
-    for name, data in payloads.items():
-        (local / name).write_text(data)
-        (asset_server.directory / name).write_text(data)
-    (asset_server.directory / "Robots").mkdir()
-    (asset_server.directory / "Robots" / "example.usd").write_text('#usda 1.0\ndef Xform "Remote" {}\n')
-    assert assets_utils.retrieve_file_path(str(local / "material.mdl")) == str(local / "material.mdl")
-
-    source = f"{asset_server.url}/scene.usda" if remote else str(local / "scene.usda")
-    result = assets_utils.retrieve_file_path(source)
-    assert result != source
-    stage = Usd.Stage.Open(result)
-    material = stage.GetPrimAtPath("/Material")
-    directory = asset_server.url if remote else str(local)
-    assert material.GetAttribute("info:mdl:sourceAsset").Get().path == f"{directory}/material.mdl"
-    assert material.GetAttribute("unresolved").Get().path == f"{directory}/missing.mdl"
-    assert material.GetAttribute("inputs:file").Get().path == f"{directory}/texture.<UDIM>.png"
-    if not remote:
-        layer = Sdf.Layer.FindOrOpen(str(local / "scene.usda"))
-        tiles = UsdShade.UdimUtils.ResolveUdimTilePaths("texture.<UDIM>.png", layer)
-        assert [tile for _, tile in tiles] == ["1002", "1004"]
-
-
-def test_resolve_reference_url_treats_windows_drive_as_local_path():
-    """Resolve a relative dependency beside a local Windows layer instead of constructing a URL."""
-    assert assets_utils._resolve_reference_url(r"C:\assets\scene.usda", "robot.usda") == r"C:\assets\robot.usda"
-
-
-@pytest.mark.parametrize("layout", ["direct", "nested", "remote", "package"])
-def test_local_usd_mirrors_remote_sublayer_without_editing_source(isolated_cache, asset_server, tmp_path, layout):
-    """Compose local and remote dependency chains without editing the authored layers."""
-    from pxr import Sdf, Usd
-
-    remote_layer = f"{asset_server.url}/Robots/example.usd"
-    layers = {
-        "local.usda": '#usda 1.0\ndef Shader "local" {\n asset info:mdl:sourceAsset = @OmniPBR.mdl@\n}\n',
-        "robot.usda": f"#usda 1.0\n(subLayers = [@{remote_layer}@, @local.usda@])\n",
-        "scene.usda": "#usda 1.0\n(subLayers = [@robot.usda@])\n",
-    }
-    local = tmp_path / "local"
-    local.mkdir()
-    for name, content in layers.items():
-        (local / name).write_text(content, encoding="utf-8")
-    (asset_server.directory / "Robots").mkdir()
-    (asset_server.directory / "Robots" / "example.usd").write_text('#usda 1.0\ndef Xform "cartpole" {}\n')
-    (asset_server.directory / "scene.usda").write_text(layers["robot.usda"])
-    (asset_server.directory / "local.usda").write_text(layers["local.usda"])
-    source = {
-        "direct": str(local / "robot.usda"),
-        "nested": str(local / "scene.usda"),
-        "remote": f"{asset_server.url}/scene.usda",
-    }
-    if layout == "package":
-        package_path = asset_server.directory / "Robots" / "example.usdz"
-        package_root = tmp_path / "package.usda"
-        package_root.write_text('#usda 1.0\n(subLayers = [@local.usda@])\ndef Xform "cartpole" {}\n')
-        with Sdf.ZipFileWriter.CreateNew(str(package_path)) as package:
-            package.AddFile(str(package_root), "package.usda")
-            package.AddFile(str(local / "local.usda"), "local.usda")
-        source[layout] = f"{remote_layer}z"
-    resolved_path = assets_utils.retrieve_file_path(source[layout])
-    stage = Usd.Stage.Open(resolved_path)
-    assert stage.GetPrimAtPath("/cartpole").IsValid()
-    assert stage.GetPrimAtPath("/local").IsValid()
-    assert stage.GetPrimAtPath("/local").GetAttribute("info:mdl:sourceAsset").Get().path == "OmniPBR.mdl"
-    assert {name: (local / name).read_text(encoding="utf-8") for name in layers} == layers
-    if layout == "package":
-        assert Path(resolved_path).read_bytes() == package_path.read_bytes()
-    for path in (resolved_path, source[layout]):
-        stage = Usd.Stage.Open(assets_utils.retrieve_file_path(path))
-        assert all(stage.GetPrimAtPath("/" + name).IsValid() for name in ("cartpole", "local"))
-        assert not stage.GetCompositionErrors()
-
-
-def test_local_usd_preserves_search_paths_and_relative_sublayers(isolated_cache, asset_server, tmp_path):
-    """Resolve in context without requiring an unavailable, unselected variant."""
-    from pxr import Ar, Sdf, Usd
-
-    remote_layer = f"{asset_server.url}/Robots/example.usd"
-    (asset_server.directory / "Robots").mkdir()
-    (asset_server.directory / "Robots" / "example.usd").write_text('#usda 1.0\ndef Xform "remote" {}\n')
-    source_dir = tmp_path / "source"
-    search_dir = tmp_path / "search"
-    source_dir.mkdir()
-    search_dir.mkdir()
-    source = source_dir / "scene.usda"
-    source.write_text("#usda 1.0\n(subLayers = [@robot.usda@, @./child.usda@])\n", encoding="utf-8")
-    (source_dir / "child.usda").write_text('#usda 1.0\ndef Xform "child" {}\n')
-    layer = Sdf.Layer.FindOrOpen(str(source))
-    prim = Sdf.PrimSpec(layer, "Variants", Sdf.SpecifierDef, "Xform")
-    variants = Sdf.VariantSetSpec(prim, "model")
-    Sdf.VariantSpec(variants, "available")
-    missing = Sdf.VariantSpec(variants, "missing")
-    missing.primSpec.referenceList.prependedItems = [Sdf.Reference("missing.usda")]
-    prim.variantSetNameList.prependedItems = ["model"]
-    prim.variantSelections["model"] = "available"
-    layer.Save()
-    for name in ("first", "second"):
-        directory = search_dir / name
-        directory.mkdir()
-        (directory / "robot.usda").write_text(f'#usda 1.0\n(subLayers = [@{remote_layer}@])\ndef Xform "{name}" {{}}\n')
-        context = Ar.ResolverContext(Ar.DefaultResolverContext([str(directory), str(source_dir)]))
-        with Ar.ResolverContextBinder(context):
-            resolved_path = assets_utils.retrieve_file_path(source.name)
-            resolved_stage = Usd.Stage.Open(resolved_path, context)
-            assert all(resolved_stage.GetPrimAtPath("/" + prim).IsValid() for prim in (name, "child", "remote"))
-            assert not resolved_stage.GetCompositionErrors()
-
-    # Neither the old files nor the resolver context change when nearer files become available.
-    (source_dir / "robot.usda").write_text('#usda 1.0\ndef Xform "nearer" {}\n')
-    (source_dir / "missing.usda").write_text('#usda 1.0\n(defaultPrim = "Root")\ndef Xform "Root" {\n int found = 1\n}')
-    with Ar.ResolverContextBinder(context):
-        resolved_stage = Usd.Stage.Open(assets_utils.retrieve_file_path(resolved_path), context)
-        assert resolved_stage.GetPrimAtPath("/nearer").IsValid()
-        variant = resolved_stage.GetPrimAtPath("/Variants")
-        variant.GetVariantSet("model").SetVariantSelection("missing")
-        assert variant.GetAttribute("found").Get() == 1
-        assert not resolved_stage.GetCompositionErrors()
-
-
-def test_a_local_usd_that_needs_no_copy_is_returned_without_a_usable_cache(isolated_cache, tmp_path, monkeypatch):
-    """A local USD whose dependencies are all local is returned in place, even where the cache cannot be created."""
-    (tmp_path / "not_a_directory").write_text("")
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "not_a_directory" / "cache"))
-    (tmp_path / "base.usda").write_text('#usda 1.0\ndef Xform "Base" {}\n')
-    scene = tmp_path / "scene.usda"
-    scene.write_text("#usda 1.0\n(subLayers = [@./base.usda@])\n")
-
-    assert assets_utils.retrieve_file_path(str(scene)) == str(scene)
-    with assets_utils.lease_file_path(str(scene)) as lease:
-        assert lease.path == str(scene)
-
-
-@pytest.mark.parametrize("failure", ["transfer", "missing"])
-def test_retrieve_file_path_retries_incomplete_tree(isolated_cache, asset_server, failure):
-    """A failed download raises, a missing dependency keeps its anchor, and a later retrieval completes the tree."""
-    from pxr import Usd
-
-    (asset_server.directory / "robot.usda").write_text("#usda 1.0\n(subLayers = [@child.usda@])\n")
-    child = asset_server.directory / "child.usda"
-    if failure == "transfer":
-        child.write_text('#usda 1.0\ndef Xform "child" {}\n')
-        asset_server.failing.add("/child.usda")
-        with pytest.raises(RuntimeError):
-            assets_utils.retrieve_file_path(f"{asset_server.url}/robot.usda")
-        asset_server.failing.clear()
-    else:
-        assert not Usd.Stage.Open(assets_utils.retrieve_file_path(f"{asset_server.url}/robot.usda")).GetPrimAtPath(
-            "/child"
-        )
-        child.write_text('#usda 1.0\ndef Xform "child" {}\n')
-
-    stage = Usd.Stage.Open(assets_utils.retrieve_file_path(f"{asset_server.url}/robot.usda"))
-    assert stage.GetPrimAtPath("/child").IsValid()
-
-
-def test_http_assets_are_retrieved(isolated_cache, asset_server):
-    """Test HTTP assets and their USD dependencies are downloaded and read, and missing ones reported."""
-    from pxr import Usd
-
-    served, root = asset_server.directory, asset_server.url
-    (served / "robot.usda").write_text('#usda 1.0\n(subLayers = [@./base.usda@])\ndef Xform "Robot" {}\n')
-    (served / "base.usda").write_text('#usda 1.0\ndef Xform "Base" {}\n')
-    (served / "actuator.pt").write_bytes(b"network weights")
-
-    assert assets_utils.check_file_path(f"{root}/robot.usda") == 2
-    stage = Usd.Stage.Open(assets_utils.retrieve_file_path(f"{root}/robot.usda"))
-    assert stage.GetPrimAtPath("/Robot").IsValid()
-    assert stage.GetPrimAtPath("/Base").IsValid()
-    assert assets_utils.read_file(f"{root}/actuator.pt").read() == b"network weights"
-    # a missing asset is reported as absent rather than as a download failure
-    assert assets_utils.check_file_path(f"{root}/missing.usda") == 0
-    with pytest.raises(FileNotFoundError):
-        assets_utils.retrieve_file_path(f"{root}/missing.usda")
-
-
-def test_localized_usd_preserves_conditional_sublayer(isolated_cache, asset_server):
-    """Keep a disabled sublayer expression evaluable when localizing a remote USD."""
-    from pxr import Sdf, Usd
-
-    served, root = asset_server.directory, asset_server.url
-    expression = '`if(${ROS}, "./Payloads/Ros/ros.usd")`'
-    layer = Sdf.Layer.CreateNew(str(served / "robot.usda"))
-    layer.expressionVariables = {"ROS": False}
-    layer.subLayerPaths = ["./base.usda", expression]
-    layer.Save()
-    (served / "base.usda").write_text('#usda 1.0\ndef Xform "Base" {}\n', encoding="utf-8")
-
-    localized = assets_utils.retrieve_file_path(f"{root}/robot.usda")
-    stage = Usd.Stage.Open(localized)
+    (asset_server.directory / "base.usda").write_text('#usda 1.0\nover "Robot" {\n def Xform "Base" {}\n}\n')
+    config = tmp_path / "ovstorage.toml"
+    config.write_text(
+        '[ovstorage]\nroot = "http"\n[ovstorage.layers.http]\n[[ovstorage.connections]]\nbackend_kind = "http"\n'
+        f'config = {{ root_url = "{asset_server.url}/", prefix = "http://assets.invalid/" }}\n'
+    )
+    # Registration must precede the interpreter's first use of Ar.
+    script = """
+import sys, ovstorage, ovstorage_usd_resolver
+with ovstorage_usd_resolver.Runtime(sys.argv[1], plugin_directory=ovstorage.bundled_plugins_dir()) as runtime:
+    from isaaclab.sim import utils
+    with runtime.bind():
+        stage = utils.create_new_stage(set_current=False)
+    url = "http://assets.invalid/robot.usda"
+    utils.add_usd_reference("/Robot", url, stage=stage)
+    assert utils.get_usd_references("/Robot", stage=stage) == [url]
+    assert stage.GetPrimAtPath("/Robot/Base").IsValid()
     assert not stage.GetCompositionErrors()
-    assert stage.GetPrimAtPath("/Base").IsValid()
-    assert expression in stage.GetRootLayer().subLayerPaths
+"""
+    subprocess.run([sys.executable, "-c", script, str(config)], check=True, timeout=30)
+    assert {path for _, path in asset_server.requests} >= {"/robot.usda", "/base.usda"}
 
 
 @pytest.mark.parametrize("validator", ["strong", "weak", "none"])
@@ -479,7 +283,6 @@ def test_retrievals_are_checked_against_the_server(isolated_cache, asset_server,
     first = assets_utils.retrieve_file_path(url)
     assert Path(first).name == "robot.urdf" and Path(first).read_text() == "<robot/>"
     (asset_server.directory / "robot.urdf").write_text('<robot name="changed"/>')
-    # a file lent earlier in the process keeps its path, so USD and other consumers share one copy
     requests_before = len(asset_server.requests)
     assert assets_utils.retrieve_file_path(url) == first
     assert len(asset_server.requests) == requests_before
@@ -488,11 +291,14 @@ def test_retrievals_are_checked_against_the_server(isolated_cache, asset_server,
     assert Path(changed).read_text() == '<robot name="changed"/>'
     # a file lent earlier keeps its contents until the process exits
     assert Path(first).read_text() == "<robot/>"
-    with assets_utils.lease_file_path(url) as lease:
-        assert Path(lease.path).read_text() == '<robot name="changed"/>'
+    with assets_utils.lease_file_path(url) as local:
+        assert Path(local).read_text() == '<robot name="changed"/>'
+    if validator != "strong":
+        assert not Path(local).exists()
     assert assets_utils.read_file(url).read() == b'<robot name="changed"/>'
     assert asset_server.downloads("robot.urdf") == (2 if validator == "strong" else 4)
-    asset_cache.session().lease.close()
+    assets_utils._files().close()
+    assert not Path(first).exists() and not Path(changed).exists()
     assert list(spool.iterdir()) == []
 
 
@@ -532,39 +338,31 @@ def test_a_file_the_server_deleted_is_not_served(isolated_cache, asset_server):
     (asset_server.directory / "policy.pt").unlink()
 
     assert assets_utils.check_file_path(url) == 0
-    for retrieve in (assets_utils.retrieve_file_path, assets_utils.lease_file_path, assets_utils.read_file):
+    for retrieve in (assets_utils.retrieve_file_path, assets_utils.read_file):
         with pytest.raises(FileNotFoundError):
             retrieve(url)
 
 
 def test_cached_files_stay_available_while_the_server_is_unreachable(isolated_cache, asset_server, tmp_path):
-    """While the server cannot be reached, cached files are served and others are missing; checks never download.
-    A cached USD tree keeps the remote reference of a dependency the cache does not hold."""
-    from pxr import Usd
-
-    (asset_server.directory / "warm.usda").write_text('#usda 1.0\ndef Xform "Warm" {}\n')
-    (asset_server.directory / "cold.usda").write_text('#usda 1.0\ndef Xform "Cold" {}\n')
-    (asset_server.directory / "scene.usda").write_text("#usda 1.0\n(subLayers = [@./warm.usda@, @./later.usda@])\n")
-    warm, cold, scene = (f"{asset_server.url}/{name}.usda" for name in ("warm", "cold", "scene"))
-    assets_utils.retrieve_file_path(scene)
+    """Availability checks never download; only cached files from the same host work offline."""
+    (asset_server.directory / "warm.pt").write_bytes(b"weights")
+    (asset_server.directory / "cold.pt").write_bytes(b"other")
+    warm, cold = f"{asset_server.url}/warm.pt", f"{asset_server.url}/cold.pt"
+    assets_utils.read_file(warm)
     assert assets_utils.check_file_path(cold) == 2
-    assert asset_server.downloads("cold.usda") == 0
+    assert asset_server.downloads("cold.pt") == 0
     # another server exposing the same path does not share the cached copy
     other = _AssetServer(tmp_path)
     other.stop()
 
     asset_server.stop()
     assert assets_utils.check_file_path(warm) == 2
-    assert Path(assets_utils.retrieve_file_path(warm)).read_text().endswith('"Warm" {}\n')
-    assert assets_utils.read_file(warm).read().endswith(b'"Warm" {}\n')
+    assert Path(assets_utils.retrieve_file_path(warm)).read_bytes() == b"weights"
+    assert assets_utils.read_file(warm).read() == b"weights"
     assert assets_utils.check_file_path(cold) == 0
-    assert assets_utils.check_file_path(f"{other.url}/warm.usda") == 0
+    assert assets_utils.check_file_path(f"{other.url}/warm.pt") == 0
     with pytest.raises(RuntimeError):
         assets_utils.retrieve_file_path(cold)
-    with assets_utils.lease_file_path(scene) as lease:
-        stage = Usd.Stage.Open(lease.path)
-        assert stage.GetPrimAtPath("/Warm").IsValid()
-        assert stage.GetRootLayer().subLayerPaths[1] == f"{asset_server.url}/later.usda"
 
 
 def test_concurrent_retrievals_download_a_file_once(isolated_cache, asset_server):
@@ -583,37 +381,13 @@ def test_concurrent_retrievals_download_a_file_once(isolated_cache, asset_server
     assert asset_server.downloads("scene.usd") == 1
 
 
-def test_lent_files_live_until_their_lease_closes(isolated_cache, asset_server):
-    """A lease keeps its files and their sources until it closes; the cached copies remain for later retrievals."""
-    from pxr import Usd
-
-    (asset_server.directory / "robot.usda").write_text(
-        '#usda 1.0\n(subLayers = [@./base.usda@])\ndef Xform "Robot" {}\n'
-    )
-    (asset_server.directory / "base.usda").write_text('#usda 1.0\ndef Xform "Base" {}\n')
-    url = f"{asset_server.url}/robot.usda"
-
-    with assets_utils.lease_file_path(url) as lease:
-        assert Usd.Stage.Open(lease.path).GetPrimAtPath("/Base").IsValid()
-        assert assets_utils.get_asset_source(lease.path, leased_only=True) == url
-        assert assets_utils.unmirror_file_path(lease.path) == url
-        files = [path for path in lease.directory.rglob("*") if path.is_file()]
-    assert files and not any(path.exists() for path in files)
-    assert assets_utils.get_asset_source(lease.path) == ""
-
-    with assets_utils.lease_file_path(url):
-        pass
-    assert asset_server.downloads() == 2
-
-
 def test_open_leases_keep_their_files_in_the_cache(isolated_cache, asset_server, monkeypatch):
     """Independent reads still hit the cache under pressure for every revision held by an open lease."""
-    monkeypatch.setattr(asset_cache, "_MAX_CACHE_BYTES", 3000)
+    monkeypatch.setattr(assets_utils, "_MAX_CACHE_BYTES", 3000)
     policy = asset_server.directory / "policy.pt"
     policy.write_bytes(b"weights")
     url = f"{asset_server.url}/policy.pt"
-    (asset_server.directory / "robot.usda").write_text("#usda 1.0\n(subLayers = [@./base.usda@])\n")
-    (asset_server.directory / "base.usda").write_text("#usda 1.0\n")
+    (asset_server.directory / "robot.urdf").write_text("<robot/>")
     fillers = []
 
     def read(name: str) -> None:
@@ -629,25 +403,25 @@ def test_open_leases_keep_their_files_in_the_cache(isolated_cache, asset_server,
     assets_utils.retrieve_file_path(url)
     # borrowing the cached copy again releases the duplicate delegate, not the one holding the copy
     assets_utils.retrieve_file_path(url, force_download=True)
-    lease = assets_utils.lease_file_path(f"{asset_server.url}/robot.usda")
-    fill_cache()
-    for name in ("policy.pt", "robot.usda", "base.usda"):
-        read(name)
-    assert [asset_server.downloads(name) for name in ("policy.pt", "robot.usda", "base.usda")] == [1, 1, 1]
+    with assets_utils.lease_file_path(f"{asset_server.url}/robot.urdf"):
+        fill_cache()
+        read("policy.pt")
+        read("robot.urdf")
+        assert asset_server.downloads("policy.pt") == asset_server.downloads("robot.urdf") == 1
 
     policy.write_bytes(b"updated")
     assets_utils.retrieve_file_path(url, force_download=True)
-    lease.close()
     fill_cache()
-    read("base.usda")
-    assert asset_server.downloads("base.usda") == 2
+    read("robot.urdf")
+    assert asset_server.downloads("robot.urdf") == 2
     # Switching the server back makes the old revision independently queryable again.
     assert assets_utils.read_file(url).read() == b"updated"
     policy.write_bytes(b"weights")
     assert assets_utils.read_file(url).read() == b"weights"
     assert asset_server.downloads("policy.pt") == 2
 
-    asset_cache.session().lease.close()
+    assets_utils._files().close()
+    assets_utils._files.cache_clear()
     fill_cache()
     read("policy.pt")
     assert asset_server.downloads("policy.pt") == 3
@@ -655,37 +429,30 @@ def test_open_leases_keep_their_files_in_the_cache(isolated_cache, asset_server,
 
 def test_presenting_a_file_never_writes_over_a_cached_copy(isolated_cache, asset_server):
     """Sources that share a local path, such as URLs differing in their query, are presented side by side."""
-    (asset_server.directory / "robot.urdf").write_text("<robot/>")
-    (asset_server.directory / "other.urdf").write_text('<robot name="other"/>')
-    asset_server.validators["/other.urdf"] = "weak"
+    file = asset_server.directory / "robot.urdf"
+    file.write_text("<robot/>")
     url = f"{asset_server.url}/robot.urdf"
-    connection = ("http", {"prefix": f"{asset_server.url}/", "root_url": f"{asset_server.url}/"})
-
-    with asset_cache.AssetLease() as lease:
-        cached = lease.present(asset_cache.session().fetch(url, connection), "robot.urdf", url)
-        download = asset_cache.session().fetch(f"{asset_server.url}/other.urdf", connection)
-        temporary = Path(download)
-        other = lease.present(download, "robot.urdf", f"{url}?revision=2")
-        assert other != cached and Path(other).read_text() == '<robot name="other"/>'
-        assert Path(cached).read_text() == "<robot/>"
-        assert not download.closed
-    assert download.closed and not temporary.exists()
+    cached = assets_utils.retrieve_file_path(url)
+    file.write_text('<robot name="other"/>')
+    other = assets_utils.retrieve_file_path(f"{url}?revision=2")
+    assert other != cached and Path(other).read_text() == '<robot name="other"/>'
+    assert Path(cached).read_text() == "<robot/>"
 
 
-def test_a_file_that_cannot_be_presented_is_released(isolated_cache, asset_server):
+def test_a_file_that_cannot_be_presented_is_released(isolated_cache, asset_server, tmp_path, monkeypatch):
     """A failed presentation releases its delegate immediately, even while the lease stays open."""
     (asset_server.directory / "robot.urdf").write_text("<robot/>")
-    asset_server.validators["/robot.urdf"] = "weak"
-    url = f"{asset_server.url}/robot.urdf"
-    connection = ("http", {"prefix": f"{asset_server.url}/", "root_url": f"{asset_server.url}/"})
-
-    with asset_cache.AssetLease() as lease:
-        (lease.directory / "robot.urdf").touch()
-        delegate = asset_cache.session().fetch(url, connection)
-        temporary = Path(delegate)
-        with pytest.raises(OSError):
-            lease.present(delegate, "robot.urdf/inner.urdf", url)
-        assert delegate.closed and not temporary.exists()
+    first = Path(assets_utils.retrieve_file_path(f"{asset_server.url}/robot.urdf"))
+    (first.parent / "nested").touch()
+    (asset_server.directory / "nested").mkdir()
+    (asset_server.directory / "nested/other.urdf").write_text("<robot/>")
+    asset_server.validators["/nested/other.urdf"] = "weak"
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setenv("TMPDIR", str(spool))
+    with pytest.raises(FileExistsError):
+        assets_utils.retrieve_file_path(f"{asset_server.url}/nested/other.urdf")
+    assert not list(spool.iterdir())
 
 
 def test_download_dir_copies_are_independent_and_kept_while_current(isolated_cache, asset_server, tmp_path, caplog):
@@ -698,7 +465,9 @@ def test_download_dir_copies_are_independent_and_kept_while_current(isolated_cac
     assert Path(saved).is_relative_to(download_dir) and Path(saved).read_bytes() == b"weights v1"
     # an independent file: writing it changes neither the cache nor files lent from it
     assert Path(saved).stat().st_nlink == 1
-    assert assets_utils.get_asset_source(saved) == url and assets_utils.get_asset_source(saved, leased_only=True) == ""
+    assert (
+        assets_utils.unmirror_file_path(saved) == url and assets_utils.unmirror_file_path(saved, leased_only=True) == ""
+    )
     inode = Path(saved).stat().st_ino
     assert assets_utils.retrieve_file_path(url, str(download_dir)) == saved
     # a saved path passed back stays in its download directory
@@ -729,66 +498,6 @@ def test_download_dir_copies_are_independent_and_kept_while_current(isolated_cac
     assert "may be out of date" in caplog.text
 
 
-def test_rewritten_usd_layers_outlive_the_process_only_in_a_given_download_dir(isolated_cache, asset_server, tmp_path):
-    """Test rewritten USD layers and their re-retrievals outlive exit only when a download directory was given."""
-    from pxr import Usd
-
-    (asset_server.directory / "base.usda").write_text('#usda 1.0\ndef Xform "Scene" {\n def Xform "Base" {}\n}\n')
-    scene = tmp_path / "scene.usda"
-    scene.write_text(
-        f'#usda 1.0\n(defaultPrim = "Scene"\n subLayers = [@{asset_server.url}/base.usda@])\ndef Xform "Scene" {{}}\n',
-        encoding="utf-8",
-    )
-    export_path = tmp_path / "export.usda"
-    script = (
-        "import json, sys\n"
-        "from types import SimpleNamespace\n"
-        "from pxr import Usd\n"
-        "import isaaclab.utils.assets as assets_utils\n"
-        "from isaaclab.sim.usd_export.base_usd_exporter import BaseUsdExporter\n"
-        "from isaaclab.sim.utils.prims import add_usd_reference\n"
-        "class Exporter(BaseUsdExporter):\n"
-        "    compute_diff = staticmethod(lambda _: [])\n"
-        "    _reduce_stage_to_environment = staticmethod(lambda _: None)\n"
-        "lent = assets_utils.retrieve_file_path(sys.argv[1])\n"
-        "reused_lent = assets_utils.retrieve_file_path(lent)\n"
-        "kept = assets_utils.retrieve_file_path(sys.argv[1], sys.argv[2])\n"
-        "stage = Usd.Stage.CreateInMemory()\n"
-        "stage.SetDefaultPrim(stage.DefinePrim('/World', 'Xform'))\n"
-        "add_usd_reference('/World/Scene', kept, stage=stage)\n"
-        "reused_kept = stage.GetRootLayer().GetPrimAtPath('/World/Scene').referenceList.prependedItems[0].assetPath\n"
-        "add_usd_reference('/World/Lent', lent, stage=stage)\n"
-        "mock_scene = SimpleNamespace(\n"
-        "    stage=stage, num_envs=1, env_ns='/World/envs', env_prim_paths=['/World/envs/env_0'],\n"
-        "    articulations={}, rigid_objects={}, rigid_object_collections={},\n"
-        "    deformable_objects={}, cable_objects={},\n"
-        "    sim=SimpleNamespace(get_physics_step_count=lambda: 0, get_gravity=lambda: (0.0, 0.0, -9.81)),\n"
-        "    cfg=SimpleNamespace(replicate_physics=False),\n"
-        ")\n"
-        "Exporter(mock_scene).export(sys.argv[3])\n"
-        "print(json.dumps([lent, reused_lent, kept, reused_kept]))\n"
-    )
-    lent, reused_lent, kept, reused_kept = json.loads(
-        subprocess.run(
-            [sys.executable, "-c", script, str(scene), str(tmp_path / "kept"), str(export_path)],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env=os.environ,
-        ).stdout.splitlines()[-1]
-    )
-    for path in (lent, reused_lent):
-        assert Path(path).is_relative_to(isolated_cache) and not Path(path).exists()
-    for path in (kept, reused_kept):
-        assert path.startswith(str(tmp_path / "kept")) and Path(path).is_file()
-    exported = Usd.Stage.Open(str(export_path))
-    assert exported.GetPrimAtPath("/World/Scene/Base").IsValid()
-    # the lent layer, removed with the process, is exported as the layer it was made from
-    references = exported.GetRootLayer().GetPrimAtPath("/World/Lent").referenceList.prependedItems
-    assert [reference.assetPath for reference in references] == [str(scene)]
-
-
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
 @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
 def test_a_process_forked_after_first_use_neither_accesses_nor_releases_assets(isolated_cache, asset_server):
@@ -796,11 +505,11 @@ def test_a_process_forked_after_first_use_neither_accesses_nor_releases_assets(i
     during the fork, and leaves the parent's files."""
     (asset_server.directory / "robot.urdf").write_text("<robot/>")
     lent = assets_utils.retrieve_file_path(f"{asset_server.url}/robot.urdf")
-    parent = asset_cache.session().lease
+    parent = assets_utils._files()
     held, release = threading.Event(), threading.Event()
 
     def hold_the_cache_lock():
-        with asset_cache.session().lock:
+        with parent.lock:
             held.set()
             release.wait()
 
@@ -833,8 +542,7 @@ def test_a_process_forked_before_first_use_lends_files_of_its_own(isolated_cache
         "import multiprocessing, sys\n"
         "from pathlib import Path\n"
         "import isaaclab.utils.assets as assets_utils\n"
-        "from isaaclab.utils import asset_cache\n"
-        "asset_cache.session().lease.directory\n"
+        "owner = assets_utils._files()\n"
         "parent, child = multiprocessing.Pipe()\n"
         "def borrow():\n"
         "    path = assets_utils.retrieve_file_path(sys.argv[1])\n"
@@ -845,7 +553,7 @@ def test_a_process_forked_before_first_use_lends_files_of_its_own(isolated_cache
         "worker.start()\n"
         "child.close()\n"
         "path = parent.recv()\n"
-        "asset_cache.session().lease.close()\n"
+        "owner.close()\n"
         "parent.send(True)\n"
         "worker.join()\n"
         "assert worker.exitcode == 0 and not Path(path).exists()\n"
@@ -860,24 +568,26 @@ def test_a_process_forked_before_first_use_lends_files_of_its_own(isolated_cache
     assert result.returncode == 0, result.stderr
 
 
-def test_files_of_a_process_that_exited_without_cleanup_are_removed_by_the_next(isolated_cache, asset_server):
-    """Files a killed process lent are removed by the next process presenting files, sparing live processes'."""
+def test_only_abandoned_borrows_need_recovery(isolated_cache, asset_server, tmp_path):
+    """Normal exit releases borrowed names; a later session reclaims abandoned ones and leaves saves alone."""
     (asset_server.directory / "robot.urdf").write_text("<robot/>")
     url = f"{asset_server.url}/robot.urdf"
     alive = assets_utils.retrieve_file_path(url)
-    script = (
-        "import os, sys\nimport isaaclab.utils.assets as assets_utils\n"
-        "print(assets_utils.retrieve_file_path(sys.argv[1]), flush=True)\nos._exit(0)\n"
-    )
-    killed = subprocess.run(
-        [sys.executable, "-c", script, url], check=True, capture_output=True, text=True, timeout=60, env=os.environ
-    ).stdout.splitlines()[-1]
-    assert Path(killed).exists()
-
-    subprocess.run(
-        [sys.executable, "-c", script.replace("os._exit(0)", ""), url], check=True, timeout=60, env=os.environ
-    )
-    assert not Path(killed).exists()
+    script = """
+import os, sys
+from isaaclab.utils.assets import retrieve_file_path
+print(retrieve_file_path(sys.argv[1]), flush=True)
+if len(sys.argv) == 2:
+    os._exit(0)
+print(retrieve_file_path(sys.argv[1], sys.argv[2]))
+"""
+    command = [sys.executable, "-c", script, url]
+    killed = Path(subprocess.check_output(command, text=True, timeout=60).splitlines()[-1])
+    assert killed.exists()
+    output = subprocess.check_output([*command, str(tmp_path / "saved")], text=True, timeout=60)
+    normal, saved = output.splitlines()[-2:]
+    assert not killed.exists() and not Path(normal).exists()
+    assert Path(saved).read_text() == "<robot/>"
     assert Path(alive).read_text() == "<robot/>"
 
 
@@ -913,7 +623,6 @@ def test_region_profile_reads_through_its_cdn(isolated_cache, asset_server, monk
 def test_unmirror_file_path_leaves_paths_outside_the_cache_unclaimed(isolated_cache, path):
     """Test a locally authored asset path is not mistaken for a cached remote copy."""
     assert assets_utils.unmirror_file_path(path) == ""
-    assert assets_utils.get_asset_source(path) == ""
 
 
 def test_unmirror_file_path_recognises_a_copy_reported_with_forward_slashes(isolated_cache, asset_server, tmp_path):

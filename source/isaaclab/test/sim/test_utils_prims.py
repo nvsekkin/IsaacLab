@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 import torch
 
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+from pxr import Ar, Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
 import isaaclab.sim as sim_utils
 from isaaclab.sim.utils.prims import _to_tuple  # type: ignore[reportPrivateUsage]
-from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR, unmirror_file_path
+from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 
 pytestmark = [pytest.mark.integration, pytest.mark.isaacsim_ci]
 
@@ -84,7 +84,7 @@ def test_create_prim():
     for prim_spec in prim.GetPrimStack():
         references.extend(prim_spec.referenceList.prependedItems)
     assert len(references) == 1
-    assert unmirror_file_path(str(references[0].assetPath)) == franka_usd
+    assert references[0].assetPath == franka_usd
 
     # check adding semantic label
     prim = sim_utils.create_prim(
@@ -427,24 +427,24 @@ USD references and variants.
 """
 
 
-def test_get_usd_references():
-    """Test get_usd_references() function."""
-    # obtain stage handle
-    stage = sim_utils.get_current_stage()
+def test_get_usd_references(tmp_path):
+    """A stage retains the host's context and authors the original search-path identifier."""
+    (tmp_path / "robot.usda").write_text(
+        '#usda 1.0\n(defaultPrim = "Robot"\n subLayers = [@./base.usda@])\ndef Xform "Robot" {}\n'
+    )
+    (tmp_path / "base.usda").write_text('#usda 1.0\nover "Robot" {\n def Xform "Base" {}\n}\n')
+    with Ar.ResolverContextBinder(Ar.DefaultResolverContext([str(tmp_path)])):
+        stage = sim_utils.create_new_stage(set_current=False)
 
     # Create a prim without USD reference
     sim_utils.create_prim("/World/NoReference", "Xform", stage=stage)
-    # Check that it has no references
     refs = sim_utils.get_usd_references("/World/NoReference", stage=stage)
     assert len(refs) == 0
 
-    # Create a prim with a USD reference
-    franka_usd = f"{ISAACLAB_NUCLEUS_DIR}/Robots/FrankaEmika/Legacy/panda_instanceable.usd"
-    sim_utils.create_prim("/World/WithReference", usd_path=franka_usd, stage=stage)
-    # Check that it has the expected reference (remote URLs are resolved to local paths)
-    refs = sim_utils.get_usd_references("/World/WithReference", stage=stage)
-    assert len(refs) == 1
-    assert unmirror_file_path(refs[0]) == franka_usd
+    sim_utils.create_prim("/World/WithReference", usd_path="robot.usda", stage=stage)
+    assert sim_utils.get_usd_references("/World/WithReference", stage=stage) == ["robot.usda"]
+    assert stage.GetPrimAtPath("/World/WithReference/Base").IsValid()
+    assert not stage.GetCompositionErrors()
 
     # Test with invalid prim path
     with pytest.raises(ValueError, match="not valid"):

@@ -6,7 +6,6 @@
 """Kit-less tests of how the USD export maps engine values and actuators to prims."""
 
 import contextlib
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,7 +22,6 @@ from isaaclab.sim.usd_export.base_usd_exporter import (
     UsdEdit,
 )
 from isaaclab.sim.usd_export.physx_usd_exporter import PhysxUsdExporter
-from isaaclab.utils import asset_cache
 
 
 class _Exporter(PhysxUsdExporter):
@@ -470,28 +468,49 @@ def test_relative_references_of_a_scene_opened_from_a_file_resolve_in_another_di
     assert exported.GetPrimAtPath("/World/Robot").GetTypeName() == "Xform"
 
 
-def test_a_lent_remote_asset_is_referenced_by_its_url_without_opening_it(tmp_path, monkeypatch, capfd, caplog):
-    """The export names a lent copy of a remote asset by its URL in a copy no stage composes, so nothing opens the URL.
+def test_open_stage_keeps_package_anchors_and_conditional_sublayers(tmp_path):
+    """OpenUSD must evaluate the original package, including the disabled ROS layer, without an anonymous copy."""
+    expression = '`if(${ROS}, "./Payloads/Ros/ros.usd")`'
+    root = Sdf.Layer.CreateNew(str(tmp_path / "scene.usda"))
+    root.expressionVariables = {"ROS": False}
+    root.subLayerPaths = ["./base.usda", expression]
+    root.Save()
+    base = tmp_path / "base.usda"
+    base.write_text(
+        '#usda 1.0\ndef Shader "Mat" {\n asset info:mdl:sourceAsset = @OmniPBR.mdl@\n'
+        " asset inputs:file = @./texture.<UDIM>.png@\n}\n"
+    )
+    package = tmp_path / "scene.usdz"
+    with Sdf.ZipFileWriter.CreateNew(str(package)) as archive:
+        archive.AddFile(root.realPath, "scene.usda")
+        archive.AddFile(str(base), "base.usda")
 
-    An import resolves the URL only with a resolver that fetches it, so the export warns about it.
-    """
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    url = "https://example.com/Robots/robot.usda"
-    lease = asset_cache.AssetLease()
-    lent = lease.directory / "robot.usda"
-    lent.write_text('#usda 1.0\n(defaultPrim = "Robot")\ndef Xform "Robot" {}\n')
-    lease.register(str(lent), url)
+    stage = BaseUsdExporter.open_stage(str(package))
+    assert not stage.GetCompositionErrors()
+    assert expression in stage.GetRootLayer().subLayerPaths
+    material = stage.GetPrimAtPath("/Mat")
+    assert material.GetAttribute("info:mdl:sourceAsset").Get().path == "OmniPBR.mdl"
+    assert material.GetAttribute("inputs:file").Get().path == "./texture.<UDIM>.png"
+
+
+def test_export_preserves_unselected_remote_reference(tmp_path, capfd, caplog):
+    """A remote reference in an unselected variant survives export without being opened."""
+    url = "https://example.invalid/Robots/robot.usda?versionId=1"
     stage = Usd.Stage.CreateInMemory()
-    stage.DefinePrim("/World/Robot").GetReferences().AddReference(str(lent))
+    robot = stage.DefinePrim("/World/Robot").GetPrimStack()[0]
+    variants = Sdf.VariantSetSpec(robot, "model")
+    Sdf.VariantSpec(variants, "local")
+    Sdf.VariantSpec(variants, "remote").primSpec.referenceList.prependedItems = [Sdf.Reference(url)]
+    robot.variantSetNameList.prependedItems = ["model"]
+    robot.variantSelections["model"] = "local"
     exporter = _Exporter(_scene(stage=stage, cable_objects={}))
     exporter._reduce_stage_to_environment = lambda stage: None
-    held = []  # an engine import may keep the stage it read alive past the diff
-    exporter.compute_diff = lambda stage: held.append(stage) or []
-
-    with lease:
-        exported = Path(exporter.export(str(tmp_path / "export.usda")))
-
-    assert f"@{url}@" in exported.read_text()
+    exporter.compute_diff = lambda stage: []
+    exported = exporter.export(str(tmp_path / "export.usda"))
+    opened = BaseUsdExporter.open_stage(exported)
+    assert opened.GetRootLayer().realPath == exported
+    assert opened.GetRootLayer().GetCompositionAssetDependencies() == [url]
+    assert not opened.GetCompositionErrors()
     assert "Could not open asset" not in capfd.readouterr().err
     assert url in caplog.text
 

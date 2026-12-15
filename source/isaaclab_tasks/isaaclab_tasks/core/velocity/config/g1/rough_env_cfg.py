@@ -26,7 +26,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sensors import CameraCfg, RayCasterCfg, patterns
 from isaaclab.sim import PinholeCameraCfg, SimulationCfg, UsdFileCfg
 from isaaclab.utils import configclass, replace
-from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR, retrieve_file_path
+from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 from isaaclab.utils.modifiers import ModifierCfg
 from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 from isaaclab.utils.string import resolve_matching_names, resolve_matching_names_values
@@ -202,7 +202,7 @@ def get_action_parameters(robot_cfg: ArticulationCfg) -> tuple[dict[str, float],
     """Read authored G1 drives and sole geometry before simulation actuator overrides."""
     from pxr import Usd, UsdGeom, UsdPhysics
 
-    stage = Usd.Stage.Open(retrieve_file_path(robot_cfg.spawn.usd_path))
+    stage = Usd.Stage.Open(robot_cfg.spawn.usd_path)
     if stage.GetCompositionErrors():
         raise ValueError(f"Could not compose G1 asset: {stage.GetCompositionErrors()}")
     root = stage.GetDefaultPrim()

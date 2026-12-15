@@ -19,10 +19,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 
-from pxr import Gf, Plug, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdUtils
+from pxr import Ar, Gf, Plug, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, UsdUtils
 
 from ... import cloner
-from ...utils.assets import check_file_path, get_asset_source, retrieve_file_path, unmirror_file_path
+from ...utils.assets import unmirror_file_path
 
 if TYPE_CHECKING:
     from ...scene import InteractiveScene
@@ -317,12 +317,12 @@ class BaseUsdExporter(ABC):
             UsdUtils.ModifyAssetPaths(
                 layer, lambda asset: asset if "://" in asset else source.ComputeAbsolutePath(asset)
             )
-        stage = Usd.Stage.Open(layer)
+        stage = Usd.Stage.Open(layer, self.scene.stage.GetPathResolverContext())
         self._reduce_stage_to_environment(stage)
         self._apply_edits(stage, self.compute_diff(stage))
         # The conversion reads the drive force limits the edits above wrote.
         self._apply_edits(stage, self._compute_pd_drive_edits(stage))
-        # The file names remote assets where the stage composed their cached copies; no stage composes this copy.
+        # Make file paths portable without recomposing the stage used to compute the edits.
         exported = Sdf.Layer.CreateAnonymous(".usda")
         exported.TransferContent(layer)
         self._make_asset_paths_portable(exported, path)
@@ -351,26 +351,12 @@ class BaseUsdExporter(ABC):
 
     @staticmethod
     def open_stage(path: str) -> Usd.Stage:
-        """Open an exported USD file, downloading referenced remote assets as Isaac Lab does when spawning them.
-
-        Args:
-            path: Exported USD file.
-
-        Returns:
-            A stage whose layer references local copies of the remote assets.
-        """
+        """Open the original layer and let OpenUSD resolve dependencies in the host's context."""
         source = Sdf.Layer.FindOrOpen(path)
         if source is None:
             raise FileNotFoundError(f"Could not open '{path}'.")
-        layer = Sdf.Layer.CreateAnonymous(".usda")
-        layer.TransferContent(source)
-        UsdUtils.ModifyAssetPaths(
-            layer,
-            lambda asset: (
-                retrieve_file_path(asset) if check_file_path(asset) == 2 else source.ComputeAbsolutePath(asset)
-            ),
-        )
-        return Usd.Stage.Open(layer)
+        context = Ar.GetResolver().GetCurrentContext()
+        return Usd.Stage.Open(source) if context.IsEmpty() else Usd.Stage.Open(source, context)
 
     def _get_engine_base(self) -> Any:
         """The base :meth:`read_engine_base` returned when the scene's physics became ready."""
@@ -479,18 +465,13 @@ class BaseUsdExporter(ABC):
         return result
 
     def _make_asset_paths_portable(self, layer: Sdf.Layer, export_path: str):
-        """Reference the source of retrieved assets, and keep files the run wrote to the temporary directory."""
-        # Lent files are removed when the process exits, and copies of remote assets exist only on this machine;
-        # reference their source instead.
-        UsdUtils.ModifyAssetPaths(
-            layer, lambda asset: get_asset_source(asset, leased_only=True) or unmirror_file_path(asset) or asset
-        )
+        """Restore the URLs of file-only inputs and keep files the run wrote to the temporary directory."""
+        UsdUtils.ModifyAssetPaths(layer, lambda asset: unmirror_file_path(asset) or asset)
         UsdUtils.ModifyAssetPaths(layer, functools.partial(self._copy_temporary_file, export_path=export_path))
         remote = sorted({asset for asset in layer.GetCompositionAssetDependencies() if "://" in asset})
         if remote:
             logger.warning(
-                "The export references remote assets; an import opens them only with a resolver that fetches them, such"
-                f" as Isaac Sim's, or after they are copied locally: {remote}."
+                f"The export references remote assets. Opening it requires a configured USD resolver: {remote}."
             )
 
     @staticmethod
@@ -498,8 +479,8 @@ class BaseUsdExporter(ABC):
         """Copy a file the run wrote to the temporary directory next to the export, and reference the copy.
 
         Such files, e.g. re-saved actuator networks, are removed with the machine's temporary directory.
-        USD layers stay referenced in place, since a copy would not carry the layers they reference; one an
-        asset converter wrote to its default temporary folder, or a rewritten copy of a layer, raises instead.
+        USD layers stay referenced in place, since a copy would not carry the layers they reference.
+        Refuse layers generated in temporary directories by asset converters or earlier localizers.
         """
         temporary = os.path.realpath(tempfile.gettempdir())
         source = os.path.realpath(asset) if os.path.isabs(asset) else None
